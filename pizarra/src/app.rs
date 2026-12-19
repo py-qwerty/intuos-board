@@ -1295,7 +1295,9 @@ impl Pizarra {
 
         // Cursor del lápiz (el del sistema no se mueve en modo Wacom)
         // Mientras se usa el táctil (o el trackpad) no se ve el puntero.
-        let touching = self.touch.fingers > 0;
+        // (Si el táctil se está ignorando porque el lápiz está sobre el papel,
+        // el lápiz manda y su puntero se ve aunque haya dedos o la mano apoyada.)
+        let touching = self.touch.fingers > 0 && !pen_near;
         // Solo aparece con el lápiz cerca de la tableta.
         if let Some(p) = self.pen_pos.filter(|_| !touching) {
             let r = match self.effective_tool() {
