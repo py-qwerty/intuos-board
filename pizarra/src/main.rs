@@ -12,6 +12,7 @@ use eframe::egui;
 
 mod ai;
 mod app;
+mod cleanup;
 mod background;
 mod edges;
 mod ink;

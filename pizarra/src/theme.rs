@@ -113,6 +113,8 @@ pub enum Icon {
     Nodes,
     /// Herramienta «Conector».
     Connector,
+    /// «Pasar a limpio con IA»: chispas.
+    Magic,
     Undo,
     Redo,
     Image,
@@ -161,6 +163,18 @@ impl Icon {
                 p.rect_stroke(Rect::from_min_max(at(0.0, 0.04), at(0.46, 0.4)), 2.0, s, egui::StrokeKind::Middle);
                 p.rect_stroke(Rect::from_min_max(at(0.54, 0.6), at(1.0, 0.96)), 2.0, s, egui::StrokeKind::Middle);
                 p.add(Shape::line(vec![at(0.23, 0.4), at(0.23, 0.78), at(0.54, 0.78)], s));
+            }
+            Icon::Magic => {
+                // Una chispa grande de cuatro puntas y dos pequeñas.
+                // (La estrella no es convexa: se pinta como dos rombos cruzados.)
+                let spark = |cx: f32, cy: f32, rad: f32| {
+                    let k = rad * 0.3;
+                    p.add(Shape::convex_polygon(vec![at(cx, cy - rad), at(cx + k, cy), at(cx, cy + rad), at(cx - k, cy)], c, Stroke::NONE));
+                    p.add(Shape::convex_polygon(vec![at(cx - rad, cy), at(cx, cy - k), at(cx + rad, cy), at(cx, cy + k)], c, Stroke::NONE));
+                };
+                spark(0.42, 0.58, 0.42);
+                spark(0.82, 0.18, 0.18);
+                spark(0.86, 0.8, 0.12);
             }
             Icon::Connector => {
                 // Un conector en codo: sale de un punto, gira dos veces y

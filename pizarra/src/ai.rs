@@ -198,6 +198,90 @@ async fn check_openai(token: String) -> CheckResult {
     }
 }
 
+// ============================================================== pedir JSON
+
+/// Modelo de Claude que se usa para las funciones de IA.
+pub const CLAUDE_MODEL: &str = "claude-opus-5-5";
+
+/// Pide a Claude una respuesta JSON que cumpla `schema`, mandándole una
+/// imagen PNG y un texto. Va en un hilo aparte, como `check`. Devuelve el
+/// JSON tal cual (texto) o un mensaje de error para el usuario.
+pub fn ask_claude_json(
+    token: String,
+    system: String,
+    text: String,
+    png: Vec<u8>,
+    schema: serde_json::Value,
+    on_done: impl FnOnce() + Send + 'static,
+) -> mpsc::Receiver<Result<String, String>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt.block_on(claude_json(token, system, text, png, schema)),
+            Err(e) => Err(format!("no se pudo preparar la conexión: {e}")),
+        };
+        let _ = tx.send(res);
+        on_done();
+    });
+    rx
+}
+
+async fn claude_json(token: String, system: String, text: String, png: Vec<u8>, schema: serde_json::Value) -> Result<String, String> {
+    use anthropic::types::beta::messages::{
+        BetaBase64ImageSourceMediaType, BetaContentBlock, BetaContentBlockParam, BetaFallbacksParam, BetaImageBlockParam,
+        BetaJsonOutputFormat, BetaMessageParam, BetaOutputConfig, BetaStopReason, MessageCreateParams,
+    };
+    use anthropic::{ApiErrorKind, CallError};
+
+    let client = anthropic::Client::builder()
+        .api_key(token)
+        // Mirar un dibujo y pensar el diagrama puede llevar un rato.
+        .timeout(Duration::from_secs(240))
+        .build()
+        .map_err(|e| format!("el token no es válido: {e}"))?;
+    let content: Vec<BetaContentBlockParam> =
+        vec![BetaImageBlockParam::from_bytes(&png, BetaBase64ImageSourceMediaType::Png).into(), BetaContentBlockParam::text(text)];
+    let params = MessageCreateParams::new(CLAUDE_MODEL, [BetaMessageParam::user(content)], 16000)
+        .system(system)
+        .output_config(BetaOutputConfig::new().format(BetaJsonOutputFormat::new(schema)))
+        // Si un filtro de seguridad rechaza la petición, otro modelo la atiende.
+        .add_beta("server-side-fallback-2026-07-01")
+        .fallbacks(BetaFallbacksParam::Default);
+    let msg = match client.beta().messages().create(params).await {
+        Ok(m) => m,
+        Err(CallError::Api(e)) => {
+            return Err(match e.kind() {
+                ApiErrorKind::Authentication => "Anthropic dice que el token no es válido: revísalo en «IA: proveedor y token…».".into(),
+                ApiErrorKind::RateLimit => "Demasiadas peticiones seguidas: prueba otra vez en un momento.".into(),
+                ApiErrorKind::PaymentRequired => "La cuenta de Anthropic no tiene saldo.".into(),
+                _ => format!("Anthropic ha respondido con un error: {e}"),
+            });
+        }
+        Err(CallError::Timeout(_)) => return Err("Claude no ha respondido a tiempo.".into()),
+        Err(CallError::Connection(_)) => return Err("No hay conexión con Anthropic (¿hay Internet?).".into()),
+        Err(e) => return Err(format!("no se pudo hablar con Claude: {e}")),
+    };
+    match msg.stop_reason {
+        Some(BetaStopReason::Refusal) => return Err("Claude no ha querido procesar este dibujo.".into()),
+        Some(BetaStopReason::MaxTokens) => return Err("La respuesta de Claude se ha cortado (dibujo demasiado grande): prueba con una zona más pequeña.".into()),
+        _ => {}
+    }
+    // Solo cuenta el texto posterior al último bloque `fallback` (lo anterior
+    // es del modelo que rechazó la petición).
+    let mut out = String::new();
+    for block in &msg.content {
+        match block {
+            BetaContentBlock::Text(t) => out.push_str(&t.text),
+            b if b.kind() == "fallback" => out.clear(),
+            _ => {}
+        }
+    }
+    if out.trim().is_empty() {
+        return Err("Claude no ha devuelto nada.".into());
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

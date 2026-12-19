@@ -25,6 +25,7 @@ mod nodes_ui;
 mod packs_ui;
 mod edges_ui;
 mod ai_ui;
+mod cleanup_ui;
 
 const PALETTE: [Color32; 7] = [
     Color32::from_rgb(28, 28, 30),
@@ -142,6 +143,7 @@ pub struct Pizarra {
     /// Detector guiado de los botones de la tableta.
     btn: buttons_ui::ButtonDetector,
     ai: ai_ui::AiPanel,
+    cleanup: cleanup_ui::CleanupState,
     doc: Doc,
     undo: Vec<Doc>,
     redo: Vec<Doc>,
@@ -286,6 +288,7 @@ impl Pizarra {
             pm: ProjectsUi::default(),
             btn: Default::default(),
             ai: Default::default(),
+            cleanup: Default::default(),
             dirty: false,
             last_autosave: 0.0,
             status: None,
@@ -587,6 +590,14 @@ impl Pizarra {
                         // Panel «Figuras»: cajas, zonas e iconos para diagramas.
                         if g.icon_button(ui, self.nodes.panel, "Figuras para diagramas: cajas, zonas, iconos…  (N)", Icon::Nodes).clicked() {
                             self.toggle_nodes_panel();
+                        }
+                        let picking = self.cleanup.picking();
+                        if g.icon_button(ui, picking, "Pasar a limpio con IA: convierte un dibujo a mano en figuras, flechas y textos", Icon::Magic).clicked() {
+                            if picking {
+                                self.cleanup = Default::default();
+                            } else {
+                                self.start_cleanup(now);
+                            }
                         }
                         g.separator(ui);
                         for c in PALETTE {
@@ -1059,6 +1070,9 @@ impl Pizarra {
                     }
                     if item(ui, "Ajustes del trazo…", "") {
                         self.popup = Popup::Ink;
+                    }
+                    if item(ui, "Pasar a limpio con IA…", "") {
+                        self.start_cleanup(now);
                     }
                     if item(ui, "IA: proveedor y token…", "") {
                         self.open_ai_panel();
@@ -1881,7 +1895,10 @@ impl Pizarra {
                 self.swallow_press = false;
             }
         }
-        if !panning && !self.swallow_press {
+        if !panning && !self.swallow_press && self.cleanup.picking() {
+            // «Pasar a limpio con IA»: se está eligiendo la zona.
+            self.cleanup_input(&ctx, &response, origin, now);
+        } else if !panning && !self.swallow_press {
             match self.effective_tool() {
                 Tool::Pen | Tool::Highlighter if pen_active => self.pen_draw(response.hovered(), origin),
                 Tool::Pen | Tool::Highlighter => self.input_draw(&ctx, &response, origin, now),
@@ -1948,6 +1965,7 @@ impl Pizarra {
         // Conectores: tiradores del seleccionado, puntos de anclaje, el que
         // se está creando…
         self.paint_edges_overlay(&ctx, &painter, origin);
+        self.paint_cleanup_overlay(&painter, origin, now);
 
         // Cruz en el centro del zoom (táctil de la tableta y trackpad)
         if let Some(c) = self.touch_center {
@@ -3043,6 +3061,7 @@ impl eframe::App for Pizarra {
         self.handle_global_input(&ctx, now, center, view_w);
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas(ui, now));
         self.floating_ui(&ctx, now, center, view_w);
+        self.cleanup_tick(&ctx, now);
         // Si el detector de botones se cerró por fuera (Esc, clic en el
         // lienzo), se guarda igualmente lo capturado.
         if self.popup != Popup::Buttons && self.touch.capture.is_some() {
