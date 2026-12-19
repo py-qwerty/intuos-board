@@ -378,7 +378,7 @@ impl Pizarra {
     pub(super) fn after_items_removed(&mut self) {
         nodes::remove_orphan_strokes(&mut self.doc.items);
         crate::edges::detach_dead_ends(&mut self.doc.items);
-        self.selected = None;
+        self.leave_selection();
         self.nodes_reset();
     }
 
@@ -932,7 +932,7 @@ impl Pizarra {
             self.nodes.editing = None;
         }
         if self.selected.is_some_and(|i| i >= self.doc.items.len()) {
-            self.selected = None;
+            self.leave_selection();
         }
     }
 

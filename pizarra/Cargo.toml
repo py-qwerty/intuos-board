@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+ab_glyph = "0.2.33" # números de los trazos en la imagen para la IA (la fuente es la de egui)
 base64 = "0.23.1"
 dirs = "7.0.0"
 eframe = "0.38.1"
@@ -14,8 +15,9 @@ serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
 # Exportar PDF anotado: lee el PDF original y le añade una capa por página.
 lopdf = { version = "0.48.0", default-features = false }
-# Dibujar iconos SVG importados (sin texto ni imágenes incrustadas: los iconos no los usan).
-resvg = { version = "0.51.0", default-features = false }
+# SVG autocontenido con texto vectorial y fuentes de la aplicación.
+roxmltree = "0.21.3"
+resvg = { version = "0.51.0", default-features = false, features = ["text"] }
 # Solo descomprimir (deflate): es lo que usan los .zip de iconos.
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # Comprimir (zlib) los iconos que el PDF lleva como imagen con transparencia.
@@ -25,7 +27,7 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 # SDK oficial de Claude (Anthropic). Es asíncrono: corre en un hilo aparte con
 # su propio tokio, para no bloquear la ventana.
 anthropic = { version = "0.3.0", default-features = false, features = ["rustls"] }
-tokio = { version = "1.54.2", features = ["rt"] }
+tokio = { version = "1.54.2", features = ["rt", "time"] }
 # OpenAI no tiene SDK oficial en Rust: HTTP directo con el mismo reqwest que ya
 # trae el SDK de Anthropic (no añade peso).
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }

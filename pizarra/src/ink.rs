@@ -63,6 +63,45 @@ impl Tip {
     }
 }
 
+/// Qué hace un botón lateral del lápiz mientras se mantiene pulsado.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum PenAction {
+    /// Nada: el lápiz dibuja como siempre.
+    Nothing,
+    /// Mover el lienzo acercando el lápiz (sin apoyar).
+    Pan,
+    /// Borrar con la punta.
+    Eraser,
+    /// Rodear con la punta lo que se quiere seleccionar (varias cosas).
+    Lasso,
+    /// Rodear con la punta la parte del dibujo que pasará a limpio la IA.
+    Cleanup,
+}
+
+impl PenAction {
+    pub const ALL: [PenAction; 5] = [PenAction::Lasso, PenAction::Eraser, PenAction::Pan, PenAction::Cleanup, PenAction::Nothing];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PenAction::Nothing => "Nada",
+            PenAction::Pan => "Mover el lienzo",
+            PenAction::Eraser => "Goma",
+            PenAction::Lasso => "Lazo: seleccionar",
+            PenAction::Cleanup => "Lazo: pasar a limpio con IA",
+        }
+    }
+
+    /// ¿Rodea con la punta (en vez de pintar o hacer clic)?
+    pub fn is_lasso(self) -> bool {
+        matches!(self, PenAction::Lasso | PenAction::Cleanup)
+    }
+
+    /// ¿La punta deja de hacer clic mientras el botón está pulsado?
+    pub fn blocks_tip(self) -> bool {
+        matches!(self, PenAction::Pan | PenAction::Lasso | PenAction::Cleanup)
+    }
+}
+
 /// Ajustes del trazo, configurables desde el panel "Trazo".
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -96,6 +135,10 @@ pub struct InkSettings {
     /// Botones de la tableta detectados: bit (máscara) de cada botón, en el
     /// orden en que se pulsaron en el detector (0 = sin detectar).
     pub tablet_buttons: [u8; 4],
+    /// Botón de abajo del lápiz (el más cercano a la punta).
+    pub pen_lower: PenAction,
+    /// Botón de arriba del lápiz.
+    pub pen_upper: PenAction,
     /// Distancia entre muestras de la curva, en píxeles de pantalla.
     pub curve_spacing: f32,
     /// Sin sincronía vertical: menos latencia (se aplica al reiniciar).
@@ -150,6 +193,8 @@ pub struct InkSettings {
     pub ai_provider: crate::ai::Provider,
     /// Modelo de Claude para las funciones de IA (uno de `ai::CLAUDE_MODELS`).
     pub ai_claude_model: String,
+    pub ai_auto: bool,
+    pub ai_svg: bool,
 }
 
 impl Default for InkSettings {
@@ -169,6 +214,8 @@ impl Default for InkSettings {
             end_taper: 0.25,
             tip: Tip::Pen,
             tablet_buttons: [0; 4],
+            pen_lower: PenAction::Lasso,
+            pen_upper: PenAction::Eraser,
             curve_spacing: 1.5,
             low_latency: false,
             show_perf: false,
@@ -191,12 +238,28 @@ impl Default for InkSettings {
             straighten_on_lift: false,
             shape_kind: Default::default(),
             ai_provider: Default::default(),
+            ai_auto: false,
+            ai_svg: true,
             ai_claude_model: crate::ai::CLAUDE_MODELS[0].id.to_owned(),
         }
     }
 }
 
 impl InkSettings {
+    /// Acción del botón del lápiz que esté pulsado (el de abajo manda), o
+    /// `Nothing` si no hay ninguno.
+    pub fn pen_action(&self, s: &crate::pen::PenSample) -> PenAction {
+        if !s.in_range {
+            PenAction::Nothing
+        } else if s.button1 {
+            self.pen_lower
+        } else if s.button2 {
+            self.pen_upper
+        } else {
+            PenAction::Nothing
+        }
+    }
+
     /// Preajuste «como iPad»: en vez de suavizar mucho (que retrasa el trazo),
     /// poco suavizado + predicción provisional; al levantar, el trazo acaba en
     /// el último punto real, con un final afinado. Solo toca el trazo.
@@ -1128,5 +1191,34 @@ mod medida_letra_pequena {
             let (m, a) = desvio(&s);
             eprintln!("{name}: desvío máx {m:.2} px, medio {a:.2} px");
         }
+    }
+}
+
+#[cfg(test)]
+mod pen_button_tests {
+    use super::*;
+    use crate::pen::PenSample;
+
+    fn sample(b1: bool, b2: bool) -> PenSample {
+        PenSample { x: 0.5, y: 0.5, pressure: 0.5, in_range: true, tip: true, eraser: false, button1: b1, button2: b2, t: 0.0 }
+    }
+
+    #[test]
+    fn botones_del_lapiz_por_defecto_y_configurables() {
+        // Ajustes de antes (sin los botones): abajo = lazo, arriba = goma.
+        let mut s: InkSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!((s.pen_lower, s.pen_upper), (PenAction::Lasso, PenAction::Eraser));
+        assert_eq!(s.pen_action(&sample(false, false)), PenAction::Nothing);
+        assert_eq!(s.pen_action(&sample(true, false)), PenAction::Lasso);
+        assert_eq!(s.pen_action(&sample(false, true)), PenAction::Eraser);
+        // Lejos de la tableta no hay acción.
+        assert_eq!(s.pen_action(&PenSample { in_range: false, ..sample(true, false) }), PenAction::Nothing);
+        // Se cambian y se guardan.
+        s.pen_lower = PenAction::Pan;
+        s.pen_upper = PenAction::Cleanup;
+        let back: InkSettings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.pen_action(&sample(true, false)), PenAction::Pan);
+        assert_eq!(back.pen_action(&sample(false, true)), PenAction::Cleanup);
+        assert!(PenAction::Cleanup.is_lasso() && PenAction::Lasso.blocks_tip() && !PenAction::Eraser.blocks_tip());
     }
 }

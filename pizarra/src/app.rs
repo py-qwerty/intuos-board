@@ -2,7 +2,7 @@
 
 use crate::background::{self, Background, Paper, Pattern};
 use crate::edges;
-use crate::ink::{self, InkBuilder, InkSettings, Tip, Transform};
+use crate::ink::{self, InkBuilder, InkSettings, PenAction, Tip, Transform};
 use crate::model::*;
 use crate::theme::{self, ACCENT, Glass, Icon};
 use crate::model::Layout;
@@ -26,6 +26,7 @@ mod packs_ui;
 mod edges_ui;
 mod ai_ui;
 mod cleanup_ui;
+mod lazo_ui;
 
 const PALETTE: [Color32; 7] = [
     Color32::from_rgb(28, 28, 30),
@@ -52,6 +53,28 @@ enum Tool {
     Shape,
     /// Conector: une figuras con flechas (ver `app/edges_ui.rs`).
     Connector,
+}
+
+/// La selección es temporal. Cambiar de objeto o insertar otro SVG
+/// mientras se selecciona conserva la herramienta de origen.
+#[derive(Default)]
+struct SelectionReturn(Option<Tool>);
+
+impl SelectionReturn {
+    fn switch(&mut self, current: &mut Tool, next: Tool) {
+        if next != Tool::Select {
+            self.0 = None;
+        } else if *current != Tool::Select {
+            self.0 = Some(*current);
+        }
+        *current = next;
+    }
+
+    fn restore(&mut self, current: &mut Tool) {
+        if let Some(previous) = self.0.take() {
+            *current = previous;
+        }
+    }
 }
 
 impl Tool {
@@ -144,11 +167,13 @@ pub struct Pizarra {
     btn: buttons_ui::ButtonDetector,
     ai: ai_ui::AiPanel,
     cleanup: cleanup_ui::CleanupState,
+    lasso: lazo_ui::LassoState,
     doc: Doc,
     undo: Vec<Doc>,
     redo: Vec<Doc>,
 
     tool: Tool,
+    selection_return: SelectionReturn,
     color: Color32,
     width: f32,
     text_size: f32,
@@ -171,6 +196,10 @@ pub struct Pizarra {
     last_frame_t: f64,
     perf: Perf,
     erase_snapshot: Option<Doc>,
+    /// Relaciones a las que la goma ha quitado la etiqueta en este gesto.
+    erase_spared: std::collections::HashSet<u64>,
+    /// ¿Ha borrado algo el gesto de goma en curso?
+    erase_changed: bool,
     editing_text: Option<usize>,
     focus_text: bool,
     selected: Option<usize>,
@@ -238,6 +267,7 @@ impl Pizarra {
             undo: Vec::new(),
             redo: Vec::new(),
             tool: Tool::Pen,
+            selection_return: Default::default(),
             color: PALETTE[0],
             width: WIDTHS[1],
             text_size: TEXT_SIZES[1],
@@ -253,6 +283,8 @@ impl Pizarra {
             last_frame_t: 0.0,
             perf: Perf::default(),
             erase_snapshot: None,
+            erase_spared: Default::default(),
+            erase_changed: false,
             editing_text: None,
             focus_text: false,
             selected: None,
@@ -289,6 +321,7 @@ impl Pizarra {
             btn: Default::default(),
             ai: Default::default(),
             cleanup: Default::default(),
+            lasso: Default::default(),
             dirty: false,
             last_autosave: 0.0,
             status: None,
@@ -369,9 +402,11 @@ impl Pizarra {
         }
     }
     fn after_doc_swap(&mut self) {
-        self.selected = None;
+        self.textures.clear();
+        self.invalidate_cleanup("Cancelado al cambiar de documento o deshacer.");
+        self.leave_selection();
+        self.lasso.clear();
         self.editing_text = None;
-        self.drag = None;
         self.nodes_reset();
         self.dirty = true;
     }
@@ -398,6 +433,11 @@ impl Pizarra {
 
     /// Añade una imagen (bytes de un archivo) centrada en `at` (mundo).
     fn add_image_bytes(&mut self, bytes: Vec<u8>, at: Pos2, view_world_w: f32) -> bool {
+        if crate::svg::is_svg(&bytes) {
+            let Ok(tree) = crate::svg::parse(&bytes) else { return false };
+            self.add_image(Arc::new(bytes), tree.size().width(), tree.size().height(), at, view_world_w);
+            return true;
+        }
         let Ok(img) = image::load_from_memory(&bytes) else { return false };
         let (w, h) = (img.width() as f32, img.height() as f32);
         self.add_image(Arc::new(bytes), w, h, at, view_world_w);
@@ -433,10 +473,22 @@ impl Pizarra {
             data,
         }));
         self.selected = Some(self.doc.items.len() - 1);
-        self.tool = Tool::Select;
+        self.switch_tool(Tool::Select);
     }
 
     fn texture(&mut self, ctx: &egui::Context, img: &ImageItem) -> Option<TextureHandle> {
+        if crate::svg::is_svg(&img.data) {
+            let size = (img.size[0].max(img.size[1]) * self.zoom * ctx.pixels_per_point()).ceil().clamp(256.,4096.) as u32;
+            let side = size.next_power_of_two().min(ctx.input(|i|i.max_texture_side) as u32);
+            if let Some(t) = self.textures.get(&img.id) {
+                let [w,h] = t.resolution();
+                if w.max(h) == side as usize { return Some(t.clone()); }
+            }
+            let ci = crate::svg::raster(&crate::svg::parse(&img.data).ok()?,side)?;
+            let t=ctx.load_texture(format!("svg-{}",img.id),ci,egui::TextureOptions::LINEAR);
+            self.textures.insert(img.id,t.clone());
+            return Some(t);
+        }
         if let Some(t) = self.textures.get(&img.id) {
             return Some(t.clone());
         }
@@ -452,7 +504,7 @@ impl Pizarra {
 
     fn insert_image_dialog(&mut self, now: f64, center: Pos2, view_w: f32) {
         if let Some(p) = rfd::FileDialog::new()
-            .add_filter("Imágenes", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
+            .add_filter("Imágenes", &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"])
             .pick_file()
         {
             let ok = std::fs::read(&p).is_ok_and(|b| self.add_image_bytes(b, center, view_w));
@@ -903,6 +955,25 @@ impl Pizarra {
                     section(ui, "Formas automáticas");
                     shapes_ui::auto_shape_settings(ui, &mut self.ink);
 
+                    section(ui, "Botones del lápiz");
+                    ui.label(egui::RichText::new("Lo que hace cada botón mientras lo mantienes pulsado. Pulsa uno para ver cuál es.").size(11.0).color(g.dim()));
+                    let pressed = self.pen.last.filter(|p| p.in_range);
+                    egui::Grid::new("pen-buttons-grid").num_columns(3).spacing([8.0, 4.0]).show(ui, |ui| {
+                        for (name, act, down) in [
+                            ("Botón de abajo", &mut self.ink.pen_lower, pressed.is_some_and(|p| p.button1)),
+                            ("Botón de arriba", &mut self.ink.pen_upper, pressed.is_some_and(|p| p.button2)),
+                        ] {
+                            ui.label(egui::RichText::new(name).color(g.fg()));
+                            egui::ComboBox::from_id_salt(name).width(190.0).selected_text(act.label()).show_ui(ui, |ui| {
+                                for a in PenAction::ALL {
+                                    ui.selectable_value(act, a, a.label());
+                                }
+                            });
+                            ui.label(egui::RichText::new(if down { "● pulsado" } else { "" }).size(11.0).color(ACCENT));
+                            ui.end_row();
+                        }
+                    });
+
                     section(ui, "Tableta");
                     ui.checkbox(&mut self.ink.map_to_window, "La tableta = la ventana (si no, toda la pantalla)");
                     ui.checkbox(&mut self.ink.keep_aspect, "Mantener proporción (círculos redondos)");
@@ -1231,8 +1302,8 @@ impl Pizarra {
                         ui.horizontal(|ui| {
                             light(ui, s.tip, "punta", blue);
                             light(ui, s.eraser && s.in_range, "goma", purple);
-                            light(ui, s.button1, "botón 1 (mover)", green);
-                            light(ui, s.button2, "botón 2 (borrar)", red);
+                            light(ui, s.button1, &format!("abajo ({})", self.ink.pen_lower.label()), green);
+                            light(ui, s.button2, &format!("arriba ({})", self.ink.pen_upper.label()), red);
                         });
                     }
                     ui.add_space(4.0);
@@ -1307,7 +1378,7 @@ impl Pizarra {
             Action::Redo => self.redo(),
             Action::NextTool | Action::PrevTool => {
                 let i = Tool::ALL.iter().position(|t| *t == self.tool).unwrap_or(0);
-                self.tool = Tool::ALL[step(i, Tool::ALL.len(), a == Action::NextTool)];
+                self.set_tool(Tool::ALL[step(i, Tool::ALL.len(), a == Action::NextTool)]);
                 self.builder = None;
             }
             Action::NextColor | Action::PrevColor => {
@@ -1534,7 +1605,17 @@ impl Pizarra {
         if t != Tool::Select {
             self.selected = None;
         }
-        self.tool = t;
+        self.switch_tool(t);
+    }
+
+    fn switch_tool(&mut self, next: Tool) {
+        self.selection_return.switch(&mut self.tool, next);
+    }
+
+    fn leave_selection(&mut self) {
+        self.selected = None;
+        self.drag = None;
+        self.selection_return.restore(&mut self.tool);
     }
 
     fn recolor_selection(&mut self) {
@@ -1887,6 +1968,8 @@ impl Pizarra {
 
         // --- Herramientas
         let pen_active = !self.pen_frame.is_empty() || self.pen.in_range();
+        // Lazo con un botón del lápiz: esas muestras no pintan.
+        let lasso_busy = self.lasso_pen(&ctx, origin, now);
         if self.swallow_press {
             let held = ctx.input(|i| i.pointer.any_down()) || self.pen_frame.iter().any(|(_, s)| s.tip);
             if held {
@@ -1895,10 +1978,15 @@ impl Pizarra {
                 self.swallow_press = false;
             }
         }
-        if !panning && !self.swallow_press && self.cleanup.picking() {
+        if panning || lasso_busy || self.swallow_press {
+            // Nada más que hacer con el puntero este frame.
+        } else if self.cleanup.picking() {
             // «Pasar a limpio con IA»: se está eligiendo la zona.
             self.cleanup_input(&ctx, &response, origin, now);
-        } else if !panning && !self.swallow_press {
+        } else if self.lasso.has_selection() {
+            // Hay una selección de lazo: se mueve o se quita.
+            self.lasso_input(&ctx, &response, origin);
+        } else {
             match self.effective_tool() {
                 Tool::Pen | Tool::Highlighter if pen_active => self.pen_draw(response.hovered(), origin),
                 Tool::Pen | Tool::Highlighter => self.input_draw(&ctx, &response, origin, now),
@@ -1917,7 +2005,7 @@ impl Pizarra {
         // de apoyar, aunque se pierda el paquete de "levantado" o se cambie de
         // herramienta a mitad (si no, el siguiente trazo se uniría a este).
         if self.pen_stroke {
-            let drawing = self.pen.last.is_some_and(|p| p.in_range && p.tip && !(p.eraser || p.button1 || p.button2));
+            let drawing = self.pen.last.is_some_and(|p| p.in_range && p.tip && !p.eraser && self.ink.pen_action(&p) == PenAction::Nothing);
             if self.builder.is_none() {
                 self.pen_stroke = false;
             } else if !drawing {
@@ -1966,6 +2054,7 @@ impl Pizarra {
         // se está creando…
         self.paint_edges_overlay(&ctx, &painter, origin);
         self.paint_cleanup_overlay(&painter, origin, now);
+        self.paint_lasso(&painter, origin, now);
 
         // Cruz en el centro del zoom (táctil de la tableta y trackpad)
         if let Some(c) = self.touch_center {
@@ -1997,25 +2086,6 @@ impl Pizarra {
             painter.circle_filled(p, 1.5, if self.pen_down { ACCENT } else { ring });
         }
 
-        // Pista inicial
-        if self.doc.items.is_empty() && self.builder.is_none() && !self.doc.layout.is_pdf() {
-            let c = self.glass().dim();
-            let title = match self.doc.layout {
-                Layout::Pdf { .. } => "PDF",
-                Layout::Infinite => "Lienzo infinito",
-                Layout::A4 { landscape: false, .. } => "Página A4",
-                Layout::A4 { landscape: true, .. } => "Página A4 horizontal",
-            };
-            painter.text(rect.center() - vec2(0.0, 14.0), Align2::CENTER_CENTER, title, FontId::proportional(22.0), c);
-            painter.text(
-                rect.center() + vec2(0.0, 16.0),
-                Align2::CENTER_CENTER,
-                theme::keys("Dibuja con el lápiz · T para escribir · ⌘V pega imágenes · dos dedos para moverte · pellizca para el zoom"),
-                FontId::proportional(13.5),
-                c,
-            );
-        }
-
         // Editor de texto flotante
         self.text_editor(&ctx, origin);
         self.node_text_editor(&ctx, &painter, origin);
@@ -2027,10 +2097,10 @@ impl Pizarra {
     }
 
     /// Herramienta activa teniendo en cuenta el lápiz: la goma del lápiz o
-    /// su botón 2 borran sin cambiar de herramienta.
+    /// el botón que tenga la acción «Goma» borran sin cambiar de herramienta.
     fn effective_tool(&self) -> Tool {
         match self.pen.last {
-            Some(p) if p.in_range && (p.eraser || p.button2) => Tool::Eraser,
+            Some(p) if p.in_range && (p.eraser || self.ink.pen_action(&p) == PenAction::Eraser) => Tool::Eraser,
             _ => self.tool,
         }
     }
@@ -2042,7 +2112,7 @@ impl Pizarra {
         let th = self.ink.pressure_threshold.clamp(0.0, 0.5);
         let frame = std::mem::take(&mut self.pen_frame);
         for (pos, s) in &frame {
-            let drawing = s.tip && !(s.eraser || s.button1 || s.button2);
+            let drawing = s.tip && !s.eraser && self.ink.pen_action(s) == PenAction::Nothing;
             if drawing {
                 if self.builder.is_none() {
                     if !hovered {
@@ -2124,39 +2194,27 @@ impl Pizarra {
             if let Some(p) = r.interact_pointer_pos() {
                 let w = self.to_world(origin, p);
                 let rad = self.eraser_radius() / self.zoom;
-                let before = self.doc.items.len();
-                let touches = |s: &Stroke| s.points.iter().any(|q| (pos2(q.x, q.y) - w).length() < rad + q.w / 2.0);
                 // Las figuras se borran enteras al tocarlas (las zonas, por el
                 // borde o el título, igual que al seleccionarlas). Las notas
                 // adhesivas son para escribir encima: pasar la goma por ellas
                 // solo borra la tinta; la nota se va con un toque suelto de la
-                // goma sobre el papel limpio.
-                let over_ink = self.doc.items.iter().any(|it| matches!(it, Item::Stroke(s) if touches(s)));
-                let tap = r.clicked() && !over_ink;
-                // Los conectores que toca la goma (por índice: para saberlo
-                // hay que mirar las figuras a las que van enganchados).
-                let cut = edges::hit_indices(&self.doc.items, w, rad);
-                let mut index = 0;
-                self.doc.items.retain(|it| {
-                    let i = index;
-                    index += 1;
-                    match it {
-                        Item::Stroke(s) => !touches(s),
-                        Item::Node(n) if n.is_note() => !(tap && n.hit(w, rad)),
-                        Item::Node(n) => !n.hit(w, rad),
-                        Item::Edge(_) => !cut.contains(&i),
-                        _ => true,
-                    }
-                });
-                if self.doc.items.len() != before {
+                // goma sobre el papel limpio. Los textos se borran al tocarlos
+                // y en una relación, tocar su etiqueta borra solo la etiqueta.
+                let tap = r.clicked() && !crate::erase::over_ink(&self.doc.items, w, rad);
+                let done = crate::erase::erase_at(&mut self.doc.items, w, rad, tap, &mut self.erase_spared);
+                if done.any() {
+                    self.erase_changed = true;
+                }
+                if done.removed > 0 {
                     // Con una nota se va lo escrito encima; los índices cambian.
                     self.after_items_removed();
                 }
             }
         }
         if r.drag_stopped() || r.clicked() {
+            self.erase_spared.clear();
             if let Some(snap) = self.erase_snapshot.take() {
-                if snap.items.len() != self.doc.items.len() {
+                if std::mem::take(&mut self.erase_changed) {
                     self.undo.push(snap);
                     self.redo.clear();
                     self.dirty = true;
@@ -2216,6 +2274,10 @@ impl Pizarra {
             self.finish_text_edit();
             self.finish_node_edit();
             self.selected = r.interact_pointer_pos().and_then(|p| self.hit_test(painter, origin, p));
+            if self.selected.is_none() {
+                self.leave_selection();
+                return;
+            }
         }
         if r.drag_started_by(PointerButton::Primary) {
             let Some(p) = r.interact_pointer_pos() else { return };
@@ -2224,6 +2286,11 @@ impl Pizarra {
                 Some((i, h)) if h.expand(4.0).contains(p0) => Some(DragOp::Resize(i)),
                 _ => {
                     self.selected = self.hit_test(painter, origin, p0);
+                    if self.selected.is_none() {
+                        self.leave_selection();
+                        self.swallow_press = true;
+                        return;
+                    }
                     self.selected.map(DragOp::Move)
                 }
             };
@@ -2435,6 +2502,10 @@ impl Pizarra {
                 }
                 match self.texture(ctx, im) {
                     Some(t) => {
+                        if crate::svg::is_svg(&im.data) {
+                            painter.image(t.id(), r, Rect::from_min_max(pos2(0.,0.),pos2(1.,1.)),Color32::WHITE);
+                            return;
+                        }
                         // Sombra suave para que la imagen "flote" sobre el papel.
                         painter.add(
                             egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(30) }
@@ -2848,7 +2919,7 @@ impl Pizarra {
                         color: self.color.to_array(),
                     }));
                     self.selected = Some(self.doc.items.len() - 1);
-                    self.tool = Tool::Select;
+                    self.switch_tool(Tool::Select);
                 }
                 _ => {}
             }
@@ -2915,7 +2986,9 @@ impl Pizarra {
                     self.set_tool(t);
                 }
             }
-            if pressed(Key::Delete) || pressed(Key::Backspace) {
+            if (pressed(Key::Delete) || pressed(Key::Backspace)) && self.lasso.has_selection() {
+                self.delete_lasso_selection(now);
+            } else if pressed(Key::Delete) || pressed(Key::Backspace) {
                 if let Some(i) = self.selected.take() {
                     self.checkpoint();
                     self.doc.items.remove(i);
@@ -2924,7 +2997,8 @@ impl Pizarra {
                 }
             }
             if pressed(Key::Escape) {
-                self.selected = None;
+                self.leave_selection();
+                self.lasso.clear();
                 self.popup = Popup::None;
                 self.focus = false;
             }
@@ -3012,8 +3086,9 @@ impl eframe::App for Pizarra {
                 }
             }
             if s.in_range {
-                // Botón 1 del lápiz: mover el lienzo.
-                if s.button1 {
+                let action = self.ink.pen_action(&s);
+                // Botón con la acción «Mover el lienzo».
+                if action == PenAction::Pan {
                     if let Some(lp) = self.pen_pan_last {
                         self.offset += pos - lp;
                     }
@@ -3022,7 +3097,7 @@ impl eframe::App for Pizarra {
                     self.pen_pan_last = None;
                 }
                 raw.events.push(Event::PointerMoved(pos));
-                let down = s.tip && !s.button1;
+                let down = s.tip && !action.blocks_tip();
                 if down != self.pen_down {
                     raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: down, modifiers });
                     self.pen_down = down;
@@ -3062,6 +3137,7 @@ impl eframe::App for Pizarra {
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas(ui, now));
         self.floating_ui(&ctx, now, center, view_w);
         self.cleanup_tick(&ctx, now);
+        self.cleanup_terminal(&ctx, now);
         // Si el detector de botones se cerró por fuera (Esc, clic en el
         // lienzo), se guarda igualmente lo capturado.
         if self.popup != Popup::Buttons && self.touch.capture.is_some() {
@@ -3240,4 +3316,36 @@ fn project_name(p: &std::path::Path) -> String {
 
 fn autosave_path() -> Option<PathBuf> {
     dirs::document_dir().map(|d| d.join("Pizarra").join("autoguardado.pizarra"))
+}
+
+
+#[cfg(test)]
+mod selection_tests {
+    use super::{SelectionReturn, Tool};
+
+    #[test]
+    fn al_salir_recupera_cada_herramienta_incluso_tras_otra_insercion() {
+        for original in Tool::ALL.into_iter().filter(|t| *t != Tool::Select) {
+            let mut active = original;
+            let mut selection = SelectionReturn::default();
+            selection.switch(&mut active, Tool::Select);
+            selection.switch(&mut active, Tool::Select);
+            assert!(active == Tool::Select);
+            selection.restore(&mut active);
+            assert!(active == original);
+        }
+    }
+
+    #[test]
+    fn respeta_el_cambio_manual_y_actualiza_el_retorno() {
+        let mut active = Tool::Highlighter;
+        let mut selection = SelectionReturn::default();
+        selection.switch(&mut active, Tool::Select);
+        selection.switch(&mut active, Tool::Eraser);
+        selection.restore(&mut active);
+        assert!(active == Tool::Eraser);
+        selection.switch(&mut active, Tool::Select);
+        selection.restore(&mut active);
+        assert!(active == Tool::Eraser);
+    }
 }

@@ -129,11 +129,7 @@ impl Doc {
                     let k = s.bounds();
                     Rect::from_min_max(pos2(k[0], k[1]), pos2(k[2], k[3]))
                 }
-                Item::Text(t) => {
-                    let lines = t.text.lines().count().max(1) as f32;
-                    let cols = t.text.lines().map(|l| l.chars().count()).max().unwrap_or(1).max(1) as f32;
-                    Rect::from_min_size(pos2(t.pos[0], t.pos[1]), vec2(t.size * cols * 0.55, t.size * 1.3 * lines))
-                }
+                Item::Text(t) => t.world_rect(),
                 Item::Image(im) => Rect::from_min_size(pos2(im.pos[0], im.pos[1]), vec2(im.size[0], im.size[1])),
                 Item::Node(n) => n.bounds(),
                 // Un conector roto (no debería haberlos) no ocupa nada.
@@ -203,6 +199,17 @@ pub struct TextBox {
     pub text: String,
     pub size: f32,
     pub color: [u8; 4],
+}
+
+impl TextBox {
+    /// Caja aproximada que ocupa en el mundo (todas sus líneas), con la
+    /// misma estimación de ancho de letra que el resto de la app.
+    pub fn world_rect(&self) -> eframe::egui::Rect {
+        use eframe::egui::{pos2, vec2, Rect};
+        let lines = self.text.lines().count().max(1) as f32;
+        let cols = self.text.lines().map(|l| l.chars().count()).max().unwrap_or(1).max(1) as f32;
+        Rect::from_min_size(pos2(self.pos[0], self.pos[1]), vec2(self.size * cols * 0.55, self.size * 1.3 * lines))
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

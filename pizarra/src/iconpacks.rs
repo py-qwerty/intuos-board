@@ -1090,7 +1090,7 @@ fn paint_color(paint: &usvg::Paint, opacity: f32, approximate: &mut bool) -> Opt
 /// convertidos en trazados, los estilos están resueltos y cada trazado conoce su
 /// transformación absoluta (la suma de las de todos sus grupos y del `viewBox`).
 /// Aquí solo se aplica esa transformación a los puntos.
-fn vector_from_tree(tree: &usvg::Tree) -> VectorIcon {
+pub(crate) fn vector_from_tree(tree: &usvg::Tree) -> VectorIcon {
     fn walk(g: &usvg::Group, opacity: f32, out: &mut Vec<VShape>, approximate: &mut bool) {
         let opacity = opacity * g.opacity().get();
         if g.clip_path().is_some() || g.mask().is_some() || !g.filters().is_empty() {
@@ -1100,7 +1100,8 @@ fn vector_from_tree(tree: &usvg::Tree) -> VectorIcon {
             match node {
                 usvg::Node::Group(child) => walk(child, opacity, out, approximate),
                 usvg::Node::Path(p) => path_shapes(p, opacity, out, approximate),
-                usvg::Node::Image(_) | usvg::Node::Text(_) => *approximate = true,
+                usvg::Node::Text(t) => walk(t.flattened(), opacity, out, approximate),
+                usvg::Node::Image(_) => *approximate = true,
             }
         }
     }

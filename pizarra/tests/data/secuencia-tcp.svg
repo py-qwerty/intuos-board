@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1304" height="828" viewBox="0 0 1304 828">
+  <g fill="#181A1F" stroke-width="5">
+    <rect x="96" y="96" width="240" height="128" rx="18" stroke="#61C6FF"/>
+    <rect x="968" y="96" width="240" height="128" rx="18" stroke="#4FE1BA"/>
+  </g>
+  <g fill="#F8FAFC" font-family="sans-serif" font-size="54" text-anchor="middle">
+    <text x="216" y="178">S1</text>
+    <text x="1088" y="178">S2</text>
+  </g>
+  <g stroke="#94A3B8" stroke-width="4" fill="none">
+    <path d="M216 224 V732 M1088 224 V732"/>
+  </g>
+  <g stroke="#61C6FF" stroke-width="6" fill="none" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M216 352 H1084 M1054 334 L1084 352 L1054 370"/>
+    <path d="M216 648 H1084 M1054 630 L1084 648 L1054 666"/>
+  </g>
+  <path d="M1088 500 H220 M250 482 L220 500 L250 518" stroke="#4FE1BA" stroke-width="6" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+  <g font-family="sans-serif" font-size="46" text-anchor="middle">
+    <rect x="583" y="280" width="138" height="60" rx="10" fill="#181A1F"/>
+    <text x="652" y="325" fill="#61C6FF">SYN</text>
+    <rect x="531" y="428" width="242" height="60" rx="10" fill="#181A1F"/>
+    <text x="652" y="473" fill="#4FE1BA">SYN-ACK</text>
+    <rect x="583" y="576" width="138" height="60" rx="10" fill="#181A1F"/>
+    <text x="652" y="621" fill="#61C6FF">ACK</text>
+  </g>
+</svg>

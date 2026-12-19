@@ -222,7 +222,7 @@ fn doc_images(doc: &Doc) -> Vec<(u64, u32, u32, Vec<u8>)> {
     let mut out = Vec::new();
     for it in &doc.items {
         if let Item::Image(im) = it {
-            if seen.insert(im.id) {
+            if !crate::svg::is_svg(&im.data) && seen.insert(im.id) {
                 if let Some((w, h, jpeg)) = to_jpeg(&im.data) {
                     out.push((im.id, w, h, jpeg));
                 }
@@ -424,7 +424,14 @@ fn page_content(doc: &Doc, page: Rect, m: [f32; 6], images: &BTreeSet<u64>, pack
                     if !r.intersects(page) {
                         continue;
                     }
-                    if images.contains(&im.id) {
+                    if crate::svg::is_svg(&im.data) {
+                        if let Ok(tree) = crate::svg::parse(&im.data) {
+                            let (ops,used)=iconpacks::pdf_ops(&iconpacks::vector_from_tree(&tree),[im.pos[0],im.pos[1],im.size[0],im.size[1]]);
+                            c.push_str(&ops);
+                            alphas.extend(used);
+                            drawn+=1;
+                        }
+                    } else if images.contains(&im.id) {
                         c.push_str("/PzGS255 gs\n");
                         alphas.insert(255);
                         let _ = writeln!(c, "q {} 0 0 {} {} {} cm /PzIm{} Do Q", f(r.width()), f(-r.height()), f(r.min.x), f(r.max.y), im.id);
