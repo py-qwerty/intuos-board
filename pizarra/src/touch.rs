@@ -64,7 +64,7 @@ pub struct PalmFilter {
 
 impl Default for PalmFilter {
     fn default() -> Self {
-        Self { side: PalmSide::Right, margin: 0.08, size: 11 }
+        Self { side: PalmSide::Right, margin: 0.08, size: 12 }
     }
 }
 
@@ -163,6 +163,8 @@ pub struct TouchPad {
     pub multi_enabled: bool,
     /// Contactos marcados como palma (hasta que se levantan).
     palms: std::collections::BTreeSet<u8>,
+    /// Paquetes seguidos en que cada contacto ha medido "grande".
+    big_streak: BTreeMap<u8, u8>,
     pub palm: PalmFilter,
     /// Palmas apoyadas ahora mismo (para mostrarlo).
     pub palm_count: usize,
@@ -174,6 +176,8 @@ pub struct TouchPad {
     pub unknown: std::collections::VecDeque<(Instant, Vec<u8>)>,
     /// Paquetes recibidos.
     pub packets: u64,
+    /// Último byte de botones de la tableta (mensaje id 0x80; bit n = botón n).
+    pub buttons: u8,
     /// Modo actual: "mover/zoom", "gesto 3-4 dedos" o "—".
     pub mode: &'static str,
     /// Paso de deslizar (fracción de la tableta).
@@ -190,7 +194,8 @@ impl TouchPad {
         let status = Arc::new(AtomicU8::new(STATUS_SEARCHING));
         let st = status.clone();
         thread::spawn(move || reader_loop(tx, st, ctx));
-        Self { rx, status, prev: BTreeMap::new(), session: Session::default(), tracks: BTreeMap::new(), tap_count: 0, tap_broken: false, multi_enabled: false, palms: Default::default(), palm: PalmFilter::default(), palm_count: 0, last_active: Vec::new(), debug: Vec::new(), unknown: Default::default(), packets: 0, mode: "—", swipe_step: 0.12, last_raw: Vec::new(), fingers: 0, sensitivity: 2400.0 }
+        Self { rx, status, prev: BTreeMap::new(), session: Session::default(), tracks: BTreeMap::new(), tap_count: 0, tap_broken: false, multi_enabled: false, palms: Default::default(),
+            big_streak: BTreeMap::new(), palm: PalmFilter::default(), palm_count: 0, last_active: Vec::new(), debug: Vec::new(), unknown: Default::default(), packets: 0, buttons: 0, mode: "—", swipe_step: 0.12, last_raw: Vec::new(), fingers: 0, sensitivity: 2400.0 }
     }
 
     pub fn status(&self) -> u8 {
@@ -209,6 +214,9 @@ impl TouchPad {
         while let Ok(frame) = self.rx.try_recv() {
             if !frame.raw.is_empty() {
                 self.packets += 1;
+                if let Some(b) = buttons_of(&frame.raw) {
+                    self.buttons = b;
+                }
                 if is_unknown(&frame.raw) {
                     self.unknown.push_front((frame.t, frame.raw.clone()));
                     self.unknown.truncate(6);
@@ -391,14 +399,18 @@ impl TouchPad {
     }
 
     /// Quita las palmas. Un contacto es palma si al apoyarse cae en la franja
-    /// del borde donde descansa la mano, o si en algún momento es grande.
+    /// del borde donde descansa la mano, o si mide "grande" en 2 paquetes
+    /// seguidos (un dedo a veces da un 6×5 suelto; la palma, 7×9 sostenido).
     /// La decisión se mantiene hasta que ese contacto se levanta.
     fn reject_palms(&mut self, all: BTreeMap<u8, Contact>) -> BTreeMap<u8, Contact> {
         self.palms.retain(|k| all.contains_key(k));
+        self.big_streak.retain(|k, _| all.contains_key(k));
         let mut fingers = BTreeMap::new();
         for (k, c) in all {
             let new = !self.prev.contains_key(&k) && !self.palms.contains(&k);
-            if (new && self.palm.in_rest_zone(&c)) || self.palm.is_big(&c) {
+            let streak = self.big_streak.entry(k).or_insert(0);
+            *streak = if self.palm.is_big(&c) { streak.saturating_add(1) } else { 0 };
+            if (new && self.palm.in_rest_zone(&c)) || *streak >= 2 {
                 self.palms.insert(k);
             }
             if !self.palms.contains(&k) {
@@ -411,6 +423,19 @@ impl TouchPad {
 
 }
 
+/// Botones de la tableta: mensaje con id 0x80, el byte siguiente es la máscara
+/// (formato de linuxwacom; se ve `02 01 80 00` en reposo).
+pub fn buttons_of(data: &[u8]) -> Option<u8> {
+    if data.first() != Some(&0x02) {
+        return None;
+    }
+    let count = (data.get(1).copied().unwrap_or(0) & 0x07) as usize;
+    (0..count).find_map(|i| {
+        let o = 2 + 8 * i;
+        (data.get(o) == Some(&0x80)).then(|| data.get(o + 1).copied().unwrap_or(0))
+    })
+}
+
 /// ¿Paquete con algo que no sea un dedo ni la máscara 0x81? (p. ej. botones)
 fn is_unknown(data: &[u8]) -> bool {
     if data.first() != Some(&0x02) {
@@ -419,7 +444,7 @@ fn is_unknown(data: &[u8]) -> bool {
     let count = (data.get(1).copied().unwrap_or(0) & 0x07) as usize;
     (0..count).any(|i| {
         let o = 2 + 8 * i;
-        data.get(o).is_some_and(|&id| !(2..=17).contains(&id) && id != 0x81)
+        data.get(o).is_some_and(|&id| !(2..=17).contains(&id) && id != 0x81 && id != 0x80)
     })
 }
 
@@ -544,12 +569,14 @@ mod tests {
             tap_broken: false,
             multi_enabled: true,
             palms: Default::default(),
+            big_streak: BTreeMap::new(),
             palm: PalmFilter { side: PalmSide::Off, ..Default::default() },
             palm_count: 0,
             last_active: Vec::new(),
             debug: Vec::new(),
             unknown: Default::default(),
             packets: 0,
+            buttons: 0,
             mode: "—",
             swipe_step: 0.12,
             last_raw: Vec::new(),
@@ -645,6 +672,20 @@ mod tests {
     }
 
     #[test]
+    fn finger_with_one_big_reading_is_not_palm() {
+        let (mut p, tx) = pad();
+        p.palm = PalmFilter::default();
+        let t = Instant::now();
+        for (i, (w, h)) in [(4, 4), (6, 5), (4, 4), (5, 6), (4, 4)].into_iter().enumerate() {
+            let mut c = BTreeMap::new();
+            c.insert(0, Contact { x: 0.3, y: 0.5, w, h });
+            tx.send(TouchFrame { contacts: c, raw: Vec::new(), t: t + Duration::from_millis(i as u64 * 8) }).unwrap();
+        }
+        p.poll(false);
+        assert_eq!((p.fingers, p.palm_count), (1, 0));
+    }
+
+    #[test]
     fn one_finger_pan_with_resting_fingertip() {
         let (mut p, tx) = pad();
         let t = Instant::now();
@@ -720,12 +761,14 @@ mod replay {
             tap_broken: false,
             multi_enabled: false,
             palms: Default::default(),
+            big_streak: BTreeMap::new(),
             palm: PalmFilter::default(),
             palm_count: 0,
             last_active: Vec::new(),
             debug: Vec::new(),
             unknown: Default::default(),
             packets: 0,
+            buttons: 0,
             mode: "—",
             swipe_step: 0.12,
             last_raw: Vec::new(),

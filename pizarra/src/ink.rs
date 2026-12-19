@@ -97,7 +97,7 @@ impl Default for InkSettings {
             palm_rejection: true,
             palm_side: crate::touch::PalmSide::Right,
             palm_margin: 0.08,
-            palm_size: 11,
+            palm_size: 12,
             gestures: Default::default(),
         }
     }
@@ -119,7 +119,14 @@ impl InkSettings {
     pub fn load() -> Self {
         Self::path()
             .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
+            .map(|mut s| {
+                // 11 era el valor por defecto antiguo: confundía dedos 6×5 con palmas.
+                if s.palm_size <= 11 {
+                    s.palm_size = 12;
+                }
+                s
+            })
             .unwrap_or_default()
     }
     pub fn save(&self) {

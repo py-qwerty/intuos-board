@@ -133,6 +133,7 @@ pub struct Pizarra {
     focus: bool,
     /// Modo debug: mapa de la tableta, lápiz, dedos, palmas, eventos.
     debug: bool,
+    last_buttons: u8,
     debug_log: std::collections::VecDeque<(f64, String)>,
 
     textures: HashMap<u64, TextureHandle>,
@@ -176,6 +177,7 @@ impl Pizarra {
             focus: false,
             touch_drag_start: None,
             debug: false,
+            last_buttons: 0,
             debug_log: Default::default(),
             textures: HashMap::new(),
             file: None,
@@ -905,6 +907,13 @@ impl Pizarra {
                             g.dim(),
                         ));
                     }
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Botones de la tableta").size(11.5).color(g.dim()));
+                        for i in 0..4 {
+                            light(ui, self.touch.buttons & (1 << i) != 0, &format!("{}", i + 1), amber);
+                        }
+                        ui.label(mono(format!("0x{:02x}", self.touch.buttons), g.dim()));
+                    });
                     let raw: String = self.touch.last_raw.iter().take(26).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
                     ui.label(mono(format!("if1: {}", if raw.is_empty() { "—" } else { &raw }), g.dim()));
                     if !self.touch.unknown.is_empty() {
@@ -1149,6 +1158,10 @@ impl Pizarra {
         if self.touch.fingers == 0 {
             self.touch_drag_start = None;
         }
+        if self.debug && self.touch.buttons != self.last_buttons {
+            self.dlog(now, format!("botones de la tableta: 0x{:02x} (antes 0x{:02x})", self.touch.buttons, self.last_buttons));
+        }
+        self.last_buttons = self.touch.buttons;
         for e in &g.events {
             if self.ink.gestures.drag3_moves_selection && self.selected.is_some() && matches!(e, TouchEvent::Swipe(3, _)) {
                 continue; // con 3 dedos se está moviendo la selección
