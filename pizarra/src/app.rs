@@ -1276,16 +1276,6 @@ impl Pizarra {
             }
         }
 
-        // Mientras se usa el táctil (o el trackpad) no se ve el puntero.
-        let touching = self.touch.fingers > 0 || self.touch_center.is_some();
-
-        // Cursor de la goma
-        if self.tool == Tool::Eraser && !touching {
-            if let Some(p) = pointer {
-                let c = if self.glass().dark { Color32::from_white_alpha(140) } else { Color32::from_black_alpha(110) };
-                painter.circle_stroke(p, self.eraser_radius(), EStroke::new(1.0, c));
-            }
-        }
 
         // Cruz en el centro del zoom (táctil de la tableta y trackpad)
         if let Some(c) = self.touch_center {
@@ -1298,17 +1288,10 @@ impl Pizarra {
             }
         }
 
-        // Aro del ratón/trackpad con pluma o rotulador (sustituye la cruz del sistema)
-        if !touching && self.pen_pos.is_none() && matches!(self.tool, Tool::Pen | Tool::Highlighter) && response.hovered() {
-            if let Some(p) = pointer {
-                let r = if self.tool == Tool::Highlighter { self.width * 2.5 } else { (self.width / 2.0).max(2.5) };
-                let ring = if self.glass().dark { Color32::from_white_alpha(170) } else { Color32::from_black_alpha(140) };
-                painter.circle_stroke(p, r + 1.5, EStroke::new(1.0, ring));
-                painter.circle_filled(p, 1.5, ring);
-            }
-        }
-
         // Cursor del lápiz (el del sistema no se mueve en modo Wacom)
+        // Mientras se usa el táctil (o el trackpad) no se ve el puntero.
+        let touching = self.touch.fingers > 0 || self.touch_center.is_some();
+        // Solo aparece con el lápiz cerca de la tableta.
         if let Some(p) = self.pen_pos.filter(|_| !touching) {
             let r = match self.effective_tool() {
                 Tool::Eraser => self.eraser_radius(),
