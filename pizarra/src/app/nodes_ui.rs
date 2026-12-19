@@ -493,11 +493,14 @@ impl Pizarra {
                             if toggle(ui, "Rayas", n.dashed, "Borde a rayas") {
                                 self.edit_selected_node(|n| n.dashed = !n.dashed);
                             }
-                            for (k, w) in [1.5_f32, 2.5, 4.0].into_iter().enumerate() {
-                                let on = (n.line_width - w).abs() < 0.26;
-                                if theme::width_dot(ui, 1.6 + k as f32 * 1.3, on, g).on_hover_text(format!("Borde de {w} px")).clicked() {
-                                    self.edit_selected_node(|n| n.line_width = w);
-                                }
+                            // Grosor continuo: cambia al momento mientras se arrastra.
+                            let mut w = n.line_width;
+                            let r = theme::width_slider(ui, &mut w, 0.5, 20.0, 96.0, g).on_hover_text(format!("Borde: {w:.1} px"));
+                            if r.changed() {
+                                self.set_width_live(w);
+                            }
+                            if !(r.dragged() || r.hovered()) {
+                                self.width_gesture = false;
                             }
                         }
                         g.separator(ui);

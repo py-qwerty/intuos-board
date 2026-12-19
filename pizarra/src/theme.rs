@@ -213,14 +213,55 @@ pub fn swatch(ui: &mut egui::Ui, color: Color32, selected: bool, dark: bool) -> 
     resp
 }
 
-/// Punto de grosor: círculo del tamaño aproximado del trazo.
-pub fn width_dot(ui: &mut egui::Ui, radius: f32, selected: bool, g: Glass) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 34.0), Sense::click());
-    let p = ui.painter();
-    if selected {
-        p.rect_filled(rect.shrink2(vec2(0.0, 4.0)), 8.0, Color32::from_rgba_unmultiplied(10, 132, 255, 40));
+/// Deslizador de grosor continuo: una cuña que va de fina a gruesa con un
+/// tirador. Se arrastra (o se hace clic, o se usa la rueda / dos dedos encima)
+/// para cambiar `value` entre `min` y `max`.
+///
+/// La escala es logarítmica: entre 1 y 2 px hay tanto recorrido como entre 10
+/// y 20 px, que es como se percibe el grosor a simple vista.
+pub fn width_slider(ui: &mut egui::Ui, value: &mut f32, min: f32, max: f32, width: f32, g: Glass) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click_and_drag());
+    let span = (max / min).ln();
+    let to_t = |v: f32| ((v.clamp(min, max) / min).ln() / span).clamp(0.0, 1.0);
+    let from_t = |t: f32| min * (span * t.clamp(0.0, 1.0)).exp();
+    let track = rect.shrink2(vec2(10.0, 0.0));
+    let mut t = to_t(*value);
+    let before = *value;
+    if resp.is_pointer_button_down_on() || resp.dragged() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            t = ((p.x - track.min.x) / track.width()).clamp(0.0, 1.0);
+        }
+    } else if resp.hovered() {
+        let dy = ui.input(|i| i.smooth_scroll_delta.y + i.smooth_scroll_delta.x);
+        if dy != 0.0 {
+            t = (t + dy * 0.002).clamp(0.0, 1.0);
+        }
     }
-    p.circle_filled(rect.center(), radius, if selected { ACCENT } else { g.fg() });
+    let new = (from_t(t) * 10.0).round() / 10.0;
+    if (new - before).abs() > 0.001 && (t - to_t(before)).abs() > 0.0005 {
+        *value = new;
+        resp.mark_changed();
+    }
+    // Dibujo: la cuña (fina a la izquierda, gruesa a la derecha) y el tirador.
+    let p = ui.painter();
+    let active = resp.hovered() || resp.dragged();
+    let dim = if g.dark { Color32::from_white_alpha(if active { 90 } else { 60 }) } else { Color32::from_black_alpha(if active { 70 } else { 45 }) };
+    let cy = rect.center().y;
+    let (h0, h1) = (0.6, 5.5);
+    p.add(egui::Shape::convex_polygon(
+        vec![pos2(track.min.x, cy - h0), pos2(track.max.x, cy - h1), pos2(track.max.x, cy + h1), pos2(track.min.x, cy + h0)],
+        dim,
+        Stroke::NONE,
+    ));
+    let x = track.min.x + to_t(*value) * track.width();
+    let filled = h0 + (h1 - h0) * to_t(*value);
+    p.add(egui::Shape::convex_polygon(
+        vec![pos2(track.min.x, cy - h0), pos2(x, cy - filled), pos2(x, cy + filled), pos2(track.min.x, cy + h0)],
+        ACCENT.linear_multiply(0.85),
+        Stroke::NONE,
+    ));
+    p.circle_filled(pos2(x, cy), 7.0, if g.dark { Color32::from_gray(235) } else { Color32::WHITE });
+    p.circle_stroke(pos2(x, cy), 7.0, Stroke::new(1.5, ACCENT));
     resp
 }
 

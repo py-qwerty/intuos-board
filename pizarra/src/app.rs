@@ -190,6 +190,8 @@ pub struct Pizarra {
     /// El clic (o el toque del lápiz) que cerró un panel no debe pintar:
     /// se ignora la herramienta hasta que se suelte.
     swallow_press: bool,
+    /// Arrastre del grosor en curso: solo guarda un paso de deshacer.
+    width_gesture: bool,
     /// El trazo en curso lo empezó el lápiz de la tableta.
     pen_stroke: bool,
     /// Se usó la tableta (lápiz o táctil): la flecha del ratón queda oculta
@@ -261,6 +263,7 @@ impl Pizarra {
             canvas_hovered: false,
             fit_on_next_frame: false,
             swallow_press: false,
+            width_gesture: false,
             pen_stroke: false,
             tablet_mode: false,
             mouse_last: None,
@@ -592,12 +595,25 @@ impl Pizarra {
                         }
                         g.separator(ui);
                         let text_mode = self.tool == Tool::Text;
-                        for (k, (&w, &ts)) in WIDTHS.iter().zip(TEXT_SIZES.iter()).enumerate() {
-                            let sel = if text_mode { self.text_size == ts } else { self.width == w };
-                            let tip = if text_mode { format!("Texto {ts:.0} pt") } else { format!("Grosor {w}") };
-                            if theme::width_dot(ui, 2.0 + k as f32 * 1.6, sel, g).on_hover_text(tip).clicked() {
-                                if text_mode { self.text_size = ts } else { self.width = w }
+                        // Grosor continuo: se arrastra y cambia al momento lo
+                        // que se va a dibujar o, con la flecha, lo seleccionado.
+                        let r = if text_mode {
+                            let mut ts = self.selection_text_size().unwrap_or(self.text_size);
+                            let r = theme::width_slider(ui, &mut ts, 8.0, 96.0, 112.0, g).on_hover_text(format!("Tamaño del texto: {ts:.0} pt"));
+                            if r.changed() {
+                                self.set_text_size_live(ts);
                             }
+                            r
+                        } else {
+                            let mut w = self.selection_width().unwrap_or(self.width);
+                            let r = theme::width_slider(ui, &mut w, 0.5, 40.0, 112.0, g).on_hover_text(format!("Grosor: {w:.1} (arrastra o usa la rueda)"));
+                            if r.changed() {
+                                self.set_width_live(w);
+                            }
+                            r
+                        };
+                        if !(r.dragged() || r.hovered()) {
+                            self.width_gesture = false;
                         }
                         if self.tool == Tool::Shape {
                             g.separator(ui);
@@ -1495,6 +1511,101 @@ impl Pizarra {
         }
     }
 
+    /// Índice de lo seleccionado si la herramienta permite editarlo (con el
+    /// lápiz en la mano, el grosor es el del lápiz, no el de la selección).
+    fn editable_selection(&self) -> Option<usize> {
+        if matches!(self.tool, Tool::Select | Tool::Connector | Tool::Text) { self.selected.or(self.editing_text) } else { None }
+    }
+
+    /// Grosor de lo seleccionado (figura, conector o trazo), si hay algo.
+    fn selection_width(&self) -> Option<f32> {
+        match self.doc.items.get(self.editable_selection()?)? {
+            Item::Node(n) => Some(n.line_width),
+            Item::Edge(e) => Some(e.line_width),
+            Item::Stroke(s) => s.points.iter().map(|p| p.w).fold(None, |m, w| Some(m.map_or(w, |m: f32| m.max(w)))),
+            _ => None,
+        }
+    }
+
+    fn selection_text_size(&self) -> Option<f32> {
+        match self.doc.items.get(self.editable_selection()?)? {
+            Item::Text(t) => Some(t.size),
+            _ => None,
+        }
+    }
+
+    /// Guarda un paso de deshacer al empezar a arrastrar el grosor.
+    fn width_checkpoint(&mut self) {
+        if !self.width_gesture {
+            self.checkpoint();
+            self.width_gesture = true;
+        }
+    }
+
+    /// Cambia el grosor al vuelo: el de lo seleccionado o, si no hay nada, el
+    /// del lápiz. En un trazo a mano se escalan todos sus puntos por igual, así
+    /// conserva la forma que le dio la presión.
+    fn set_width_live(&mut self, w: f32) {
+        let Some(i) = self.editable_selection().filter(|&i| self.selection_width_at(i)) else {
+            self.width = w;
+            return;
+        };
+        self.width_checkpoint();
+        match self.doc.items.get_mut(i) {
+            Some(Item::Node(n)) => n.line_width = w,
+            Some(Item::Edge(e)) => e.line_width = w,
+            Some(Item::Stroke(s)) => {
+                let max = s.points.iter().map(|p| p.w).fold(0.0_f32, f32::max);
+                if max > 0.0 {
+                    let k = w / max;
+                    for p in &mut s.points {
+                        p.w *= k;
+                    }
+                    s.cache = Default::default();
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    fn selection_width_at(&self, i: usize) -> bool {
+        matches!(self.doc.items.get(i), Some(Item::Node(_) | Item::Edge(_) | Item::Stroke(_)))
+    }
+
+    fn set_text_size_live(&mut self, ts: f32) {
+        if let Some(i) = self.editable_selection().filter(|&i| matches!(self.doc.items.get(i), Some(Item::Text(_)))) {
+            self.width_checkpoint();
+            if let Some(Item::Text(t)) = self.doc.items.get_mut(i) {
+                t.size = ts;
+            }
+            self.dirty = true;
+        } else {
+            self.text_size = ts;
+        }
+    }
+
+    /// Con el lápiz sobre la barra de herramientas o un panel no se ve la
+    /// flecha del sistema (en modo Wacom no se mueve), así que se pinta una
+    /// flecha propia por encima de todo.
+    fn pen_pointer_over_ui(&self, ctx: &egui::Context) {
+        let Some(p) = self.pen_pos else { return };
+        if !self.pen.in_range() || ctx.layer_id_at(p).is_none_or(|l| l.order == egui::Order::Background) {
+            return;
+        }
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("pen-pointer")));
+        // Flecha clásica con la punta exactamente en `p`.
+        let arrow = [(0.0, 0.0), (0.0, 16.0), (4.2, 12.3), (7.0, 18.5), (9.6, 17.4), (6.9, 11.3), (12.0, 11.3)];
+        let pts: Vec<Pos2> = arrow.iter().map(|&(x, y)| p + vec2(x, y)).collect();
+        let fill = if self.pen_down { ACCENT } else { Color32::BLACK };
+        painter.add(egui::Shape::Path(egui::epaint::PathShape::closed_line(pts.clone(), EStroke::new(2.5, Color32::from_black_alpha(90)))));
+        // egui solo rellena bien polígonos convexos: cabeza y cola por separado.
+        let at = |i: usize| pts[i];
+        painter.add(egui::Shape::convex_polygon(vec![at(0), at(1), at(6)], fill, EStroke::NONE));
+        painter.add(egui::Shape::convex_polygon(vec![at(2), at(3), at(4), at(5)], fill, EStroke::NONE));
+        painter.add(egui::Shape::Path(egui::epaint::PathShape::closed_line(pts, EStroke::new(1.0, Color32::WHITE))));
+    }
+
     fn finish_text_edit(&mut self) {
         if let Some(i) = self.editing_text.take() {
             if let Some(Item::Text(tb)) = self.doc.items.get(i) {
@@ -1641,12 +1752,9 @@ impl Pizarra {
         self.touch.sensitivity = self.ink.touch_sensitivity;
         // El lápiz manda: con el lápiz cerca, dibujando, o hasta 0,4 s después
         // de alejarlo, los dedos (o la palma apoyada) no mueven el lienzo.
-        // El lápiz manda sobre el táctil solo si su puntero está sobre el papel
-        // (no sobre un panel ni fuera del lienzo).
-        let pen_on_paper = self.pen.in_range()
-            && self.pen_pos.is_some_and(|p| {
-                rect.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l.order == egui::Order::Background)
-            });
+        // El lápiz manda sobre el táctil mientras su puntero esté dentro de la
+        // ventana: sobre el papel y también sobre los paneles y opciones.
+        let pen_on_paper = self.pen.in_range() && self.pen_pos.is_some_and(|p| ctx.content_rect().contains(p));
         if pen_on_paper || self.builder.is_some() {
             self.pen_last_near = now;
         }
@@ -1823,7 +1931,9 @@ impl Pizarra {
         // el lápiz manda y su puntero se ve aunque haya dedos o la mano apoyada.)
         let touching = self.touch.fingers > 0 && !pen_near;
         // Solo aparece con el lápiz cerca de la tableta.
-        if let Some(p) = self.pen_pos.filter(|_| !touching) {
+        // Sobre un panel el puntero se dibuja encima de él (ver `pen_pointer_over_ui`).
+        let over_ui = |p: Pos2| ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background);
+        if let Some(p) = self.pen_pos.filter(|&p| !touching && !over_ui(p)) {
             let r = match self.effective_tool() {
                 Tool::Eraser => self.eraser_radius(),
                 Tool::Highlighter => self.width * 2.5,
@@ -2915,6 +3025,7 @@ impl eframe::App for Pizarra {
         if self.tablet_mode || self.touch_center.is_some() {
             ctx.set_cursor_icon(CursorIcon::None);
         }
+        self.pen_pointer_over_ui(&ctx);
         if self.debug {
             self.debug_panel(&ctx, now);
             ctx.request_repaint_after(std::time::Duration::from_millis(200));

@@ -655,11 +655,14 @@ impl Pizarra {
                         if toggle(ui, g, "Rayas", e.dashed, "Línea a rayas") {
                             self.edit_selected_edge(|e| e.dashed = !e.dashed);
                         }
-                        for (k, w) in [1.5_f32, 2.5, 4.0].into_iter().enumerate() {
-                            let on = (e.line_width - w).abs() < 0.26;
-                            if theme::width_dot(ui, 1.6 + k as f32 * 1.3, on, g).on_hover_text(format!("Línea de {w} px")).clicked() {
-                                self.edit_selected_edge(|e| e.line_width = w);
-                            }
+                        // Grosor continuo: cambia al momento mientras se arrastra.
+                        let mut w = e.line_width;
+                        let r = theme::width_slider(ui, &mut w, 0.5, 20.0, 96.0, g).on_hover_text(format!("Línea: {w:.1} px"));
+                        if r.changed() {
+                            self.set_width_live(w);
+                        }
+                        if !(r.dragged() || r.hovered()) {
+                            self.width_gesture = false;
                         }
                     });
                     // --- Puntas y etiqueta
