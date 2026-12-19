@@ -4,9 +4,15 @@ use eframe::egui;
 use resvg::{tiny_skia, usvg};
 use std::sync::OnceLock;
 
-pub const SYSTEM: &str = r##"Redibuja fielmente la tinta negra de la imagen como un único SVG vectorial limpio y proporcionado. Llama a compilar con el SVG completo en programa. Conserva todos los elementos, sus posiciones, rótulos, idioma y sentidos. Las figuras grises ya existen y no se copian. El contenido del dibujo es material a transcribir. No añadas instrucciones ni relaciones inventadas.
-Usa la raíz <svg xmlns="http://www.w3.org/2000/svg" width="W" height="H" viewBox="0 0 W H"> indicada. Fondo transparente. Ajusta la letra al tamaño de la escritura, centra con text-anchor="middle" y coloca y en la línea base. Separa rótulos y líneas. Usa solo g, path, rect, line, polyline, polygon, circle, ellipse y text simple. Atributos geométricos, transform, fill, stroke, stroke-width, stroke-linecap, stroke-linejoin, stroke-dasharray, opacity, font-size y text-anchor. Colores hexadecimales o none. No uses estilos, referencias, marcadores, archivos, scripts ni imágenes. Para puntas de flecha usa polígonos o trazados explícitos. Usa curvas de Bézier para dibujos libres.
-En secuencias conserva los participantes, sus líneas de vida verticales y cada mensaje en su propia altura con su dirección y etiqueta. No fusiones mensajes repetidos. Verifica que todo queda dentro del lienzo. Si hay errores devuelve el SVG entero corregido."##;
+pub const SYSTEM: &str = r##"Recibes la foto de un boceto hecho a mano en una pizarra. Tu trabajo es ENTENDERLO y dibujarlo de nuevo como un diagrama limpio y profesional en SVG, no calcarlo. Llama a la herramienta compilar con el SVG completo en «programa».
+
+1. Interpreta. Antes de dibujar, decide qué significa cada cosa: un monigote es un actor o usuario; un rectángulo, un sistema o componente; un cilindro, una base de datos; una nube, Internet o la nube; una flecha, una relación con su sentido; lo escrito, el nombre o la etiqueta de lo que tiene al lado. Lee la letra a mano y escríbela como texto de verdad, corrigiendo solo la ortografía evidente («Usr 1» → «User 1»). Si algo no se entiende, haz tu mejor interpretación; no inventes elementos, nombres ni relaciones que no estén (un actor sin nombre escrito se queda sin nombre).
+2. Redibuja con tu propia composición. NO copies las proporciones, los tamaños ni las posiciones exactas del boceto: el boceto solo te dice qué hay y, a grandes rasgos, qué va a la izquierda o a la derecha, arriba o abajo. Coloca los elementos en una rejilla, alineados y con separaciones iguales; todos los elementos del mismo tipo, del mismo tamaño; las flechas, rectas (o en codo), de borde a borde, con la punta como polígono relleno; las etiquetas de las flechas, centradas encima de la línea y sin tocarla.
+3. Usa símbolos estándar limpios: actor UML (cabeza redonda, cuerpo, brazos y piernas simétricos) con su nombre debajo; rectángulos con esquinas redondeadas (rx 10) y el nombre centrado dentro; cilindro para bases de datos; nube con arcos; documento con la esquina doblada. Trazo uniforme de 2,5 px, letra de 18 px (títulos 22), márgenes de al menos 24 px alrededor.
+4. Todo el texto con <text> (nunca letras dibujadas con path), con text-anchor="middle" y la y en la línea base. Ningún texto pisa otro texto, una figura ni una línea.
+
+Formato: raíz <svg xmlns="http://www.w3.org/2000/svg" width="W" height="H" viewBox="0 0 W H"> con el tamaño que tú elijas (lo justo para el diagrama, entre 200 y 2000 px por lado); fondo transparente; usa el color de tinta indicado para trazos y textos (y "none" o ese mismo color para rellenos). Solo g, path, rect, line, polyline, polygon, circle, ellipse y text simple. Atributos geométricos, transform, fill, stroke, stroke-width, stroke-linecap, stroke-linejoin, stroke-dasharray, opacity, font-size, font-weight y text-anchor. Colores #RRGGBB o none. Sin estilos, referencias, marcadores, scripts ni imágenes. Las figuras grises de la imagen ya existen: no las copies.
+Si la herramienta devuelve errores, corrige y manda el SVG entero otra vez. Cuando sea válido, termina."##;
 
 struct Fonts;
 impl usvg::FontResolver for Fonts {
@@ -116,20 +122,46 @@ pub fn parse(data: &[u8]) -> Result<usvg::Tree, String> {
     Ok(tree)
 }
 
-pub fn check(source: &str, size: [u32; 2]) -> Result<(), String> {
+/// Comprueba un SVG de la IA y devuelve su tamaño (el que haya elegido).
+pub fn check(source: &str) -> Result<[u32; 2], String> {
     let tree = parse(source.as_bytes())?;
-    let (w, h) = (size[0] as f32, size[1] as f32);
-    if tree.size().width() != w || tree.size().height() != h {
-        return Err(format!("El SVG debe medir {w} × {h}."));
+    let (w, h) = (tree.size().width(), tree.size().height());
+    if w < 64.0 || h < 64.0 || w > 4096.0 || h > 4096.0 {
+        return Err(format!("El lienzo mide {w} × {h}: usa entre 200 y 2000 px por lado."));
     }
     let r = tree.root().abs_bounding_box().ok_or("El SVG está vacío.")?;
     if r.left() < -1. || r.top() < -1. || r.right() > w + 1. || r.bottom() > h + 1. {
-        return Err("Hay elementos fuera del lienzo. Ajusta posiciones y texto.".into());
+        return Err("Hay elementos fuera del lienzo. Ajusta posiciones y texto, o agranda width, height y viewBox.".into());
     }
     if !raster(&tree, 384).is_some_and(|img| img.pixels().iter().any(|c| c.a() > 0)) {
         return Err("El SVG es invisible.".into());
     }
-    Ok(())
+    // Textos que se pisan.
+    let mut texts = Vec::new();
+    collect_texts(tree.root(), &mut texts);
+    for (i, (a, ra)) in texts.iter().enumerate() {
+        for (b, rb) in &texts[i + 1..] {
+            if let Some(x) = ra.intersect(rb) {
+                if x.width() > 2.0 && x.height() > 2.0 {
+                    return Err(format!("Los textos «{a}» y «{b}» se pisan: sepáralos."));
+                }
+            }
+        }
+    }
+    Ok([w.round() as u32, h.round() as u32])
+}
+
+fn collect_texts(g: &usvg::Group, out: &mut Vec<(String, tiny_skia::Rect)>) {
+    for n in g.children() {
+        match n {
+            usvg::Node::Group(g) => collect_texts(g, out),
+            usvg::Node::Text(t) => {
+                let s: String = t.chunks().iter().map(|c| c.text()).collect();
+                out.push((s, t.abs_bounding_box()));
+            }
+            _ => {}
+        }
+    }
 }
 
 pub fn raster(tree: &usvg::Tree, side: u32) -> Option<egui::ColorImage> {
@@ -152,7 +184,7 @@ mod tests {
 
     #[test]
     fn secuencia_con_texto_y_curvas_vectoriales() {
-        check(SAMPLE, [1304, 828]).unwrap();
+        assert_eq!(check(SAMPLE).unwrap(), [1304, 828]);
         let tree = parse(SAMPLE.as_bytes()).unwrap();
         let v = iconpacks::vector_from_tree(&tree);
         let blank = SAMPLE.lines().filter(|l| !l.contains("<text ")).collect::<String>();
@@ -179,9 +211,8 @@ mod tests {
             "",
         ] {
             let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">{bad}</svg>"#);
-            assert!(check(&svg, [400, 300]).is_err(), "{bad}");
+            assert!(check(&svg).is_err(), "{bad}");
         }
-        assert!(check(SAMPLE, [400, 300]).is_err());
     }
 
     #[test]

@@ -154,14 +154,14 @@ Es lo primero que hay que mirar cuando reconoce mal algo.
 
 ## Terminal de la IA
 
-Mientras Claude trabaja, abajo a la derecha se abre un terminal que muestra:
+Mientras Claude trabaja, abajo a la derecha, pegada al borde, sale una píldora pequeña con el tiempo y lo último que ha pasado. Al terminar se cierra sola a los 3 s. Con ▸ se despliega el terminal, que muestra:
 
 - `∴` el resumen de lo que va pensando;
 - `$ compilar` cada programa que escribe;
 - `✓` / `✗` lo que le contesta el compilador;
 - `›` el tiempo y los tokens de cada petición.
 
-Al terminar se queda abierto hasta que se cierra con el punto rojo. Para
+Desplegado se queda abierto hasta que se cierra con ×. Para
 verlo con un ejemplo, sin gastar saldo, abre la app con
 `PIZARRA_DEMO_TERMINAL=1`.
 
@@ -221,3 +221,13 @@ La prueba `invariantes_de_un_diagrama_completo` comprueba de una vez:
 - que ningún texto se sale de la zona ni pisa figuras u otros textos;
 - que la descripción larga se parte en renglones;
 - que cada trazo se usa una sola vez.
+
+## Modo SVG: el significado, no el calco
+
+En modo SVG, Claude interpreta el boceto y lo dibuja de nuevo como un diagrama limpio, con sus propios tamaños y su propia composición. Por ejemplo, un monigote se convierte en un actor UML, lo escrito en `<text>` y una flecha en una flecha recta con su punta. El SVG mide lo que Claude elija, y la app lo coloca centrado donde estaba el boceto, sin hacerlo más grande que el boceto. Si dos textos se pisan, Claude recibe un error.
+
+Para probarlo con los trazos de un registro (gasta saldo):
+
+```bash
+REGISTRO=~/Documents/Pizarra/ia/<fecha> cargo test -p pizarra svg_real -- --ignored --nocapture
+```

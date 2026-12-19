@@ -23,6 +23,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use eframe::egui;
+
 pub const WACOM_VID: u16 = 0x056A;
 pub const INTUOS_PT_S_PID: u16 = 0x0302;
 
@@ -213,6 +215,27 @@ impl Diag {
         if let Ok(mut g) = self.inner.lock() {
             g.read_error = Some(line);
         }
+    }
+}
+
+/// Tras un intento fallido de abrir la tableta, cuánto se espera para el
+/// siguiente. Corto, porque al recuperar el foco puede que el controlador
+/// (intuos-mac-driver) aún no la haya soltado del todo.
+pub const RETRY: Duration = Duration::from_millis(500);
+
+/// ¿Tiene el foco la ventana de Pizarra? Solo entonces se queda con la
+/// tableta: con el foco en otra app la suelta, para que el controlador la
+/// recupere y la tableta siga funcionando como siempre en el resto del sistema.
+///
+/// egui lo sabe por la ventana; se puede preguntar desde cualquier hilo.
+pub fn has_focus(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().focused.unwrap_or(i.focused))
+}
+
+/// Espera, sin tocar la tableta, a que la ventana tenga el foco.
+pub fn wait_for_focus(ctx: &egui::Context) {
+    while !has_focus(ctx) {
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

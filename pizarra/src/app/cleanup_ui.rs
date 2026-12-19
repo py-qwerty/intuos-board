@@ -40,6 +40,8 @@ struct Terminal {
     t0: f64,
     /// Segundos que tardó (cuando termina).
     took: Option<f64>,
+    /// Desplegado (si no, solo una píldora pequeña pegada al borde).
+    expanded: bool,
 }
 
 struct Running {
@@ -178,8 +180,8 @@ impl Pizarra {
         if let Some(native) = cleanup::local_program(&self.doc, &zone, px)
             && let Some(req) = cleanup::prepare_mode(&self.doc, &zone, color, px, false, svg)
             && let Some(program) = (if svg { cleanup::local_svg(&req) } else { Some(native) })
-            && (if let Some(size) = req.svg_size {
-                crate::svg::check(&program, size).is_ok()
+            && (if req.svg_size.is_some() {
+                crate::svg::check(&program).is_ok()
             } else {
                 crate::esquema::compile(&program, &req.ctx).errors() == 0
             })
@@ -244,9 +246,9 @@ impl Pizarra {
             tool,
             ai::Budget { strokes: req.ctx.strokes.len(), auto: self.ink.ai_auto, cancel: cancel.clone() },
             move |input| {
-                let result = if let Some(size) = svg_size {
-                    match crate::svg::check(input["programa"].as_str().unwrap_or_default(), size) {
-                        Ok(()) => ai::Validation { feedback: "SVG válido.".into(), errors: 0, warnings: 0 },
+                let result = if svg_size.is_some() {
+                    match crate::svg::check(input["programa"].as_str().unwrap_or_default()) {
+                        Ok(_) => ai::Validation { feedback: "SVG válido.".into(), errors: 0, warnings: 0 },
                         Err(e) => ai::Validation { feedback: format!("- {e} Devuelve el SVG completo corregido."), errors: 1, warnings: 0 },
                     }
                 } else {
@@ -260,7 +262,7 @@ impl Pizarra {
             },
             move || c.request_repaint(),
         );
-        self.cleanup.term = Terminal { lines: Vec::new(), open: true, live: true, t0: now, took: None };
+        self.cleanup.term = Terminal { lines: Vec::new(), open: true, live: true, t0: now, took: None, expanded: false };
         let fill = crate::nodes::triangulate(&zone);
         self.cleanup.running = Some(Running { req, cancel, zone, fill, rx, t0: now, status: String::new(), log });
     }
@@ -388,74 +390,94 @@ impl Pizarra {
     pub(super) fn cleanup_terminal(&mut self, ctx: &egui::Context, now: f64) {
         // `PIZARRA_DEMO_TERMINAL=1`: se abre con un ejemplo (para verlo sin
         // gastar saldo).
-        if !self.cleanup.term.open && self.cleanup.term.took.is_none() && std::env::var_os("PIZARRA_DEMO_TERMINAL").is_some() {
-            self.cleanup.term = Terminal { lines: demo_lines(), open: true, live: true, t0: now - 7.0, took: None };
+        static DEMO: std::sync::Once = std::sync::Once::new();
+        if std::env::var_os("PIZARRA_DEMO_TERMINAL").is_some() && !DEMO.is_completed() {
+            DEMO.call_once(|| {});
+            self.cleanup.term = Terminal { lines: demo_lines(), open: true, live: true, t0: now - 7.0, took: None, expanded: false };
         }
         if !self.cleanup.term.open {
             return;
         }
-        const W: f32 = 400.0;
-        const H: f32 = 300.0;
-        let bg = Color32::from_rgba_unmultiplied(13, 15, 20, 246);
+        // Plegado y al terminar: se cierra solo a los 3 s.
+        if let Some(took) = self.cleanup.term.took {
+            if !self.cleanup.term.expanded && now - (self.cleanup.term.t0 + took) > 3.0 {
+                self.cleanup.term.open = false;
+                return;
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        const W: f32 = 320.0;
+        const H: f32 = 170.0;
+        let bg = Color32::from_rgba_unmultiplied(13, 15, 20, 238);
         let dim = Color32::from_rgb(110, 118, 132);
         let mono = |size: f32| FontId::monospace(size);
-        // Por encima de la barra de abajo (páginas, zoom…).
-        let at = pos2(self.canvas_rect.max.x - 16.0, self.canvas_rect.max.y - 72.0);
-        let mut close = false;
-        let mut cancel = false;
+        // Pegado al borde derecho, por encima de la barra de abajo.
+        let at = pos2(self.canvas_rect.max.x - 6.0, self.canvas_rect.max.y - 72.0);
+        let (mut close, mut cancel, mut toggle) = (false, false, false);
         let term = &self.cleanup.term;
+        let running = self.cleanup.running.is_some();
+        let (status, status_c) = match term.took {
+            Some(t) => (format!("✓ {t:.0} s"), Color32::from_rgb(63, 185, 80)),
+            None => {
+                let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][(now * 12.0) as usize % 10];
+                (format!("{spin} {:.0} s", now - term.t0), Color32::from_rgb(121, 192, 255))
+            }
+        };
         egui::Area::new(egui::Id::unique("ia-terminal")).pivot(Align2::RIGHT_BOTTOM).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::NONE
                 .fill(bg)
                 .stroke(EStroke::new(1.0, Color32::from_white_alpha(22)))
-                .corner_radius(12.0)
-                .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(110) })
-                .inner_margin(egui::Margin { left: 12, right: 10, top: 9, bottom: 10 })
+                .corner_radius(if term.expanded { 10.0 } else { 14.0 })
+                .shadow(egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(90) })
+                .inner_margin(egui::Margin { left: 10, right: 8, top: 5, bottom: 5 })
                 .show(ui, |ui| {
-                    ui.set_width(W);
-                    ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-                    // Barra de título: semáforo, título y tiempo.
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    // Línea de estado: siempre visible (es la píldora plegada).
                     ui.horizontal(|ui| {
-                        for (i, c) in [Color32::from_rgb(255, 95, 87), Color32::from_rgb(254, 188, 46), Color32::from_rgb(40, 200, 64)].into_iter().enumerate()
-                        {
-                            let (r, resp) = ui.allocate_exact_size(vec2(12.0, 12.0), if i == 0 { Sense::click() } else { Sense::hover() });
-                            ui.painter().circle_filled(r.center(), 5.5, c);
-                            if i == 0 && resp.hovered() {
-                                ui.painter().text(r.center(), Align2::CENTER_CENTER, "×", mono(10.0), Color32::from_rgb(90, 20, 15));
-                            }
-                            if resp.clicked() {
-                                close = true;
-                            }
+                        ui.label(egui::RichText::new(&status).font(mono(10.5)).color(status_c));
+                        if !term.expanded {
+                            // Lo último que ha pasado, en una línea.
+                            let last = term
+                                .lines
+                                .iter()
+                                .rev()
+                                .find(|(k, _)| *k != LogKind::Program)
+                                .map(|(_, t)| t.trim_start_matches(['✅', '❌']).trim().lines().next().unwrap_or("").to_owned())
+                                .unwrap_or_else(|| "Claude está mirando el dibujo…".into());
+                            let short: String = if last.chars().count() > 38 { last.chars().take(37).chain(['…']).collect() } else { last };
+                            ui.label(egui::RichText::new(short).font(mono(10.5)).color(dim));
+                        } else {
+                            ui.label(egui::RichText::new("claude · pasar a limpio").font(mono(10.5)).color(dim));
                         }
-                        if self.cleanup.running.is_some() && ui.small_button("Cancelar").clicked() {
+                        if running && ui.add(egui::Button::new(egui::RichText::new("Cancelar").font(mono(10.0))).small()).clicked() {
                             cancel = true;
                         }
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new("claude · pasar a limpio").font(mono(11.0)).color(dim));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let (txt, col) = match term.took {
-                                Some(t) => (format!("listo · {t:.0} s"), Color32::from_rgb(63, 185, 80)),
-                                None => {
-                                    let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][(now * 12.0) as usize % 10];
-                                    (format!("{spin} {:.0} s", now - term.t0), Color32::from_rgb(121, 192, 255))
-                                }
-                            };
-                            ui.label(egui::RichText::new(txt).font(mono(11.0)).color(col));
+                        let arrow = if term.expanded { "▾" } else { "▸" };
+                        if ui.add(egui::Button::new(egui::RichText::new(arrow).font(mono(11.0)).color(dim)).frame(false)).on_hover_text("Ver el detalle").clicked() {
+                            toggle = true;
+                        }
+                        if ui.add(egui::Button::new(egui::RichText::new("×").font(mono(12.0)).color(dim)).frame(false)).on_hover_text("Cerrar").clicked() {
+                            close = true;
+                        }
+                    });
+                    if term.expanded {
+                        ui.painter().hline(ui.min_rect().x_range(), ui.min_rect().bottom() + 2.0, EStroke::new(1.0, Color32::from_white_alpha(14)));
+                        ui.add_space(3.0);
+                        egui::ScrollArea::vertical().max_height(H).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                            ui.set_width(W);
+                            for (kind, text) in &term.lines {
+                                Self::terminal_line(ui, *kind, text);
+                            }
+                            if term.live && (now * 2.0) as i64 % 2 == 0 {
+                                ui.label(egui::RichText::new("▍").font(mono(10.5)).color(Color32::from_rgb(121, 192, 255)));
+                            }
                         });
-                    });
-                    ui.painter().hline(ui.min_rect().x_range(), ui.min_rect().bottom() + 3.0, EStroke::new(1.0, Color32::from_white_alpha(14)));
-                    ui.add_space(4.0);
-                    egui::ScrollArea::vertical().max_height(H).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-                        ui.set_width(W - 8.0);
-                        for (kind, text) in &term.lines {
-                            Self::terminal_line(ui, *kind, text);
-                        }
-                        if term.live && (now * 2.0) as i64 % 2 == 0 {
-                            ui.label(egui::RichText::new("▍").font(mono(11.0)).color(Color32::from_rgb(121, 192, 255)));
-                        }
-                    });
+                    }
                 });
         });
+        if toggle {
+            self.cleanup.term.expanded = !self.cleanup.term.expanded;
+        }
         if cancel {
             self.invalidate_cleanup("Cancelado por el usuario.");
             self.flash("Conversión cancelada.", now);

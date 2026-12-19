@@ -556,21 +556,33 @@ fn reader_loop(tx: Sender<TouchFrame>, status: Arc<AtomicU8>, diag: Arc<Diag>, c
     loop {
         status.store(STATUS_SEARCHING, Ordering::Relaxed);
         // Qué entrada HID es el táctil depende del sistema: lo decide `tablet.rs`.
+        // Sin foco no se toca la tableta (la usa el controlador).
+        tablet::wait_for_focus(&ctx);
         if let Some(mut port) = tablet::open(Role::Touch, &diag) {
             status.store(STATUS_CONNECTED, Ordering::Relaxed);
             ctx.request_repaint();
             let mut contacts: BTreeMap<u8, Contact> = BTreeMap::new();
             let mut buf = [0u8; 64];
+            let mut last_data = Instant::now();
             loop {
-                match port.read(&mut buf, 500, |d| d.first() == Some(&0x02)) {
+                if !tablet::has_focus(&ctx) {
+                    // Se ha ido el foco: se levantan los dedos y se suelta la tableta.
+                    if !contacts.is_empty() {
+                        let _ = tx.send(TouchFrame { contacts: BTreeMap::new(), raw: Vec::new(), t: Instant::now() });
+                    }
+                    break;
+                }
+                // Lecturas cortas para notar enseguida si se va el foco.
+                match port.read(&mut buf, 100, |d| d.first() == Some(&0x02)) {
                     Ok(0) => {
                         // Sin datos en 500 ms: si hubo dedos, se han levantado.
-                        if !contacts.is_empty() {
+                        if !contacts.is_empty() && last_data.elapsed() >= Duration::from_millis(500) {
                             contacts.clear();
                             let _ = tx.send(TouchFrame { contacts: contacts.clone(), raw: Vec::new(), t: Instant::now() });
                         }
                     }
                     Ok(n) => {
+                        last_data = Instant::now();
                         let data = &buf[..n];
                         parse(data, &mut contacts);
                         status.store(STATUS_RECEIVING, Ordering::Relaxed);
@@ -584,7 +596,9 @@ fn reader_loop(tx: Sender<TouchFrame>, status: Arc<AtomicU8>, diag: Arc<Diag>, c
             }
         }
         ctx.request_repaint();
-        thread::sleep(Duration::from_secs(2));
+        if tablet::has_focus(&ctx) {
+            thread::sleep(tablet::RETRY);
+        }
     }
 }
 

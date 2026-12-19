@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub const MAX_X: f32 = 15200.0;
 pub const MAX_Y: f32 = 9500.0;
@@ -91,13 +91,24 @@ impl PenReader {
             let epoch = Instant::now();
             loop {
                 st.store(STATUS_SEARCHING, Ordering::Relaxed);
+                // Sin foco no se toca la tableta (la usa el controlador).
+                tablet::wait_for_focus(&ctx);
                 // `open` ya pide el modo Wacom (coordenadas absolutas y presión).
                 if let Some(mut port) = tablet::open(Role::Pen, &dg) {
                     st.store(STATUS_CONNECTED, Ordering::Relaxed);
                     ctx.request_repaint();
                     let mut buf = [0u8; 64];
                     loop {
-                        match port.read(&mut buf, 1000, |d| parse(d, 0.0).is_some()) {
+                        if !tablet::has_focus(&ctx) {
+                            // Se ha ido el foco: el lápiz «se aleja» (por si
+                            // había un trazo a medias) y se suelta la tableta.
+                            let t = epoch.elapsed().as_secs_f64();
+                            let away = PenSample { x: 0.0, y: 0.0, pressure: 0.0, in_range: false, tip: false, eraser: false, button1: false, button2: false, t };
+                            let _ = tx.send(away);
+                            break;
+                        }
+                        // Lecturas cortas para notar enseguida si se va el foco.
+                        match port.read(&mut buf, 100, |d| parse(d, 0.0).is_some()) {
                             Ok(0) => {}
                             Ok(n) => {
                                 let t = epoch.elapsed().as_secs_f64();
@@ -117,7 +128,9 @@ impl PenReader {
                     }
                 }
                 ctx.request_repaint();
-                thread::sleep(Duration::from_secs(2));
+                if tablet::has_focus(&ctx) {
+                    thread::sleep(tablet::RETRY);
+                }
             }
         });
         Self { rx, status, diag, last: None }

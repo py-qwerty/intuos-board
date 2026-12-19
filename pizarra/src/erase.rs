@@ -11,7 +11,7 @@
 
 use crate::edges;
 use crate::model::{Item, Stroke};
-use eframe::egui::{pos2, Pos2, Rect};
+use eframe::egui::{pos2, vec2, Pos2, Rect};
 use std::collections::HashSet;
 
 /// Lo que ha hecho una pasada de la goma.
@@ -73,7 +73,11 @@ pub fn erase_at(items: &mut Vec<Item>, p: Pos2, rad: f32, tap: bool, spared: &mu
             Item::Node(n) if n.is_note() => !(tap && n.hit(p, rad)),
             Item::Node(n) => !n.hit(p, rad),
             Item::Edge(e) => spared.contains(&e.id) || !cut.contains(&i),
-            Item::Image(_) => true,
+            // Los dibujos SVG (los de «Pasar a limpio») se borran al tocarlos;
+            // las fotos y páginas importadas, no.
+            Item::Image(im) => {
+                !(crate::svg::is_svg(&im.data) && touches_rect(Rect::from_min_size(pos2(im.pos[0], im.pos[1]), vec2(im.size[0], im.size[1])), p, rad))
+            }
         }
     });
     out.removed = before - items.len();
@@ -150,5 +154,16 @@ mod tests {
         assert_eq!(erase_at(&mut items, pos2(0.0, 0.0), 6.0, false, &mut HashSet::new()).removed, 0);
         assert_eq!(erase_at(&mut items, pos2(0.0, 0.0), 6.0, true, &mut HashSet::new()).removed, 1);
         assert_eq!(erase_at(&mut items, pos2(400.0, 0.0), 6.0, false, &mut HashSet::new()).removed, 1);
+    }
+
+    #[test]
+    fn la_goma_borra_dibujos_svg_pero_no_fotos() {
+        let img = |id: u64, data: &[u8]| {
+            Item::Image(crate::model::ImageItem { id, pos: [0.0, 0.0], size: [100.0, 100.0], data: std::sync::Arc::new(data.to_vec()) })
+        };
+        let mut items = vec![img(1, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"), img(2, b"\x89PNG....")];
+        let out = erase_at(&mut items, pos2(50.0, 50.0), 6.0, false, &mut HashSet::new());
+        assert_eq!(out.removed, 1);
+        assert!(matches!(&items[..], [Item::Image(im)] if im.id == 2));
     }
 }

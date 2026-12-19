@@ -245,7 +245,7 @@ pub fn prepare_mode(doc: &Doc, zone: &[Pos2], color: [u8; 4], px: f32, remote: b
     if svg {
         let color = if doc.background.paper.is_dark() { "#F1F5F9" } else { "#172033" };
         let prompt = format!(
-            "Una imagen de {w} × {h} píxeles. Usa width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\". Tinta principal {color}. Mantén transparente el fondo."
+            "El boceto ocupa {w} × {h} píxeles en la imagen (solo como referencia: el diagrama limpio tiene el tamaño que tú elijas). Color de tinta: {color}. Fondo transparente. Primero di en una línea qué representa el boceto; después llama a compilar."
         );
         return Some(Request { svg_size, png, png_numbers: vec![], prompt, ctx });
     }
@@ -581,9 +581,9 @@ fn same_stroke(a: &Stroke, b: &Stroke) -> bool {
 /// Si mientras tanto se han creado elementos, los identificadores nuevos
 /// siguen sin chocar; si se borró una figura que el programa usaba, error.
 pub fn apply(doc: &mut Doc, req: &Request, program: &str) -> Result<Summary, String> {
-    if let Some(size) = req.svg_size {
+    if let Some(drawn) = req.svg_size {
         let src = program.trim();
-        crate::svg::check(src, size)?;
+        let size = crate::svg::check(src)?;
         // Comprobar la selección completa antes de quitar el primer trazo.
         let mut matched = std::collections::BTreeSet::new();
         for stroke in &req.ctx.strokes {
@@ -614,10 +614,17 @@ pub fn apply(doc: &mut Doc, req: &Request, program: &str) -> Result<Summary, Str
             keep
         });
         let id = doc.new_id();
+        // El diagrama tiene su propio tamaño: va centrado donde estaba el
+        // boceto, a la misma escala que la imagen que vio la IA, y nunca
+        // más grande que el boceto.
+        let sketch = Rect::from_min_size(req.ctx.origin, vec2(drawn[0] as f32, drawn[1] as f32) / req.ctx.scale);
+        let natural = vec2(size[0] as f32, size[1] as f32) / req.ctx.scale;
+        let k = (sketch.width().max(sketch.height()) / natural.x.max(natural.y)).min(1.0);
+        let placed = Rect::from_center_size(sketch.center(), natural * k);
         doc.items.push(Item::Image(crate::model::ImageItem {
             id,
-            pos: [req.ctx.origin.x, req.ctx.origin.y],
-            size: size.map(|v| v as f32 / req.ctx.scale),
+            pos: [placed.min.x, placed.min.y],
+            size: [placed.width(), placed.height()],
             data: std::sync::Arc::new(src.as_bytes().to_vec()),
         }));
         return Ok(Summary { shapes: 1, replaced: matched.len(), ..Default::default() });
@@ -815,7 +822,7 @@ mod tests {
         let svg = local_svg(&vector).unwrap();
         assert!(vector.images().is_empty());
         assert!(svg.contains("<rect "));
-        crate::svg::check(&svg, vector.svg_size.unwrap()).unwrap();
+        crate::svg::check(&svg).unwrap();
         let req = prepare_request(&doc, &zone(), [0; 4], 1.0, false).unwrap();
         assert!(req.images().is_empty());
         assert_eq!(apply(&mut doc, &req, &prog).unwrap().nodes, 1);
@@ -1147,6 +1154,65 @@ mod tests {
         log.append(&format!("\n## Resultado\n\n{out:?}"));
         println!("Registro: {}", log.dir.display());
         println!("{out:?}");
+    }
+
+    /// Prueba DE VERDAD del modo SVG (gasta saldo) con los trazos de un
+    /// registro: `REGISTRO=carpeta cargo test -p pizarra svg_real -- --ignored --nocapture`.
+    /// Deja el SVG y su PNG en `target/ejemplo-ia/svg/`.
+    #[test]
+    #[ignore]
+    fn svg_real() {
+        use crate::ai;
+        let dir = std::path::PathBuf::from(std::env::var("REGISTRO").expect("falta REGISTRO=carpeta"));
+        let saved: crate::esquema::SavedContext = serde_json::from_str(&std::fs::read_to_string(dir.join("contexto.json")).unwrap()).unwrap();
+        let mut doc = Doc::default();
+        let mut b = Rect::NOTHING;
+        for s in saved.strokes {
+            b = b.union(stroke_box(&s));
+            doc.items.push(Item::Stroke(s));
+        }
+        let req = prepare_mode(&doc, &rect_zone(b.expand(10.0)), [0, 0, 0, 255], 1.0, true, true).unwrap();
+        let token = ai::load_token(ai::Provider::Anthropic).expect("no hay token");
+        let model = ai::claude_model(&std::env::var("MODELO").unwrap_or_else(|_| "claude-sonnet-5-5".into()));
+        let tool = ai::ToolSpec { name: TOOL, description: "Valida y coloca un dibujo SVG completo en la selección.", schema: tool_schema() };
+        let rx = ai::claude_tool_loop(
+            token,
+            model,
+            req.system(),
+            req.prompt.clone(),
+            req.images(),
+            tool,
+            ai::Budget { strokes: req.ctx.strokes.len(), auto: false, cancel: Default::default() },
+            |input| match crate::svg::check(input["programa"].as_str().unwrap_or_default()) {
+                Ok(_) => ai::Validation { feedback: "SVG válido.".into(), errors: 0, warnings: 0 },
+                Err(e) => ai::Validation { feedback: format!("- {e} Devuelve el SVG completo corregido."), errors: 1, warnings: 0 },
+            },
+            || {},
+        );
+        let res = loop {
+            match rx.recv().expect("se cortó") {
+                ai::LoopEvent::Log(k, m) => println!("{k:?}: {m}"),
+                ai::LoopEvent::Done(r) => break r,
+                _ => {}
+            }
+        };
+        let svg = res.unwrap()["programa"].as_str().unwrap().to_owned();
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/ejemplo-ia/svg");
+        std::fs::create_dir_all(&out).unwrap();
+        let name = dir.file_name().unwrap().to_string_lossy().to_string();
+        std::fs::write(out.join(format!("{name}.svg")), &svg).unwrap();
+        let tree = crate::svg::parse(svg.as_bytes()).unwrap();
+        let img = crate::svg::raster(&tree, 900).unwrap();
+        let [w, h] = img.resolution();
+        let mut rgba = image::RgbaImage::new(w as u32, h as u32);
+        for (i, c) in img.pixels().iter().enumerate() {
+            // Sobre blanco para verlo.
+            let a = c.a() as f32 / 255.0;
+            let mix = |v: u8| (v as f32 + 255.0 * (1.0 - a)).min(255.0) as u8;
+            rgba.put_pixel((i % w) as u32, (i / w) as u32, image::Rgba([mix(c.r()), mix(c.g()), mix(c.b()), 255]));
+        }
+        rgba.save(out.join(format!("{name}.png"))).unwrap();
+        println!("{}", out.join(format!("{name}.png")).display());
     }
 
     /// Vuelve a compilar (sin llamar a Claude) el último programa de un
