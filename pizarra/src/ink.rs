@@ -143,6 +143,11 @@ pub struct InkSettings {
     pub straighten_on_lift: bool,
     /// Figura elegida en la herramienta «Formas».
     pub shape_kind: crate::shapes::ShapeKind,
+
+    // --- IA
+    /// Proveedor de IA activo. El token NO se guarda aquí sino en el Llavero
+    /// (ver `ai.rs`).
+    pub ai_provider: crate::ai::Provider,
 }
 
 impl Default for InkSettings {
@@ -183,6 +188,7 @@ impl Default for InkSettings {
             auto_shape_tolerance: 0.5,
             straighten_on_lift: false,
             shape_kind: Default::default(),
+            ai_provider: Default::default(),
         }
     }
 }

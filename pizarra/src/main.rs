@@ -10,6 +10,7 @@
 
 use eframe::egui;
 
+mod ai;
 mod app;
 mod background;
 mod edges;

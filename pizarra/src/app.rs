@@ -24,6 +24,7 @@ mod buttons_ui;
 mod nodes_ui;
 mod packs_ui;
 mod edges_ui;
+mod ai_ui;
 
 const PALETTE: [Color32; 7] = [
     Color32::from_rgb(28, 28, 30),
@@ -99,6 +100,7 @@ enum Popup {
     Tip,
     Buttons,
     Shape,
+    Ai,
 }
 
 /// Formulario abierto en el gestor de proyectos.
@@ -139,6 +141,7 @@ enum DragOp {
 pub struct Pizarra {
     /// Detector guiado de los botones de la tableta.
     btn: buttons_ui::ButtonDetector,
+    ai: ai_ui::AiPanel,
     doc: Doc,
     undo: Vec<Doc>,
     redo: Vec<Doc>,
@@ -282,6 +285,7 @@ impl Pizarra {
             file: None,
             pm: ProjectsUi::default(),
             btn: Default::default(),
+            ai: Default::default(),
             dirty: false,
             last_autosave: 0.0,
             status: None,
@@ -689,6 +693,7 @@ impl Pizarra {
             Popup::Tip => self.tip_popup(ctx),
             Popup::Buttons => self.buttons_popup(ctx),
             Popup::Shape => self.shape_popup(ctx),
+            Popup::Ai => self.ai_popup(ctx),
             Popup::None => {}
         }
 
@@ -1054,6 +1059,9 @@ impl Pizarra {
                     }
                     if item(ui, "Ajustes del trazo…", "") {
                         self.popup = Popup::Ink;
+                    }
+                    if item(ui, "IA: proveedor y token…", "") {
+                        self.open_ai_panel();
                     }
                     ui.add_space(6.0);
                     ui.separator();

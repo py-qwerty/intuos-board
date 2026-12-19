@@ -1,0 +1,250 @@
+//! IA: proveedores (Anthropic y OpenAI) y sus tokens.
+//!
+//! Ideas clave:
+//! - El token **nunca** va a un archivo (ni a `ajustes.json` ni a los
+//!   proyectos): se guarda en el Llavero de macOS o en el Administrador de
+//!   credenciales de Windows, con el crate `keyring`. En `ajustes.json` solo
+//!   queda qué proveedor está activo.
+//! - Se pueden guardar los dos tokens a la vez; las funciones de IA usarán el
+//!   del proveedor activo.
+//! - Comprobar un token es pedir la lista de modelos al proveedor: no gasta
+//!   nada y dice si la clave vale. Va en un hilo aparte para no congelar la
+//!   ventana; el resultado llega por un canal.
+
+use serde::{Deserialize, Serialize};
+use std::sync::mpsc;
+use std::time::Duration;
+
+/// Nombre del "servicio" con el que se guardan los tokens en el Llavero.
+const KEYRING_SERVICE: &str = "Pizarra";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Provider {
+    #[default]
+    Anthropic,
+    OpenAi,
+}
+
+impl Provider {
+    pub const ALL: [Provider; 2] = [Provider::Anthropic, Provider::OpenAi];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Provider::Anthropic => "Anthropic (Claude)",
+            Provider::OpenAi => "OpenAI",
+        }
+    }
+
+    /// Cómo empiezan sus tokens (para avisar si se pega el de otro).
+    pub fn key_prefix(self) -> &'static str {
+        match self {
+            Provider::Anthropic => "sk-ant-",
+            Provider::OpenAi => "sk-",
+        }
+    }
+
+    /// Dónde se crea un token.
+    pub fn keys_url(self) -> &'static str {
+        match self {
+            Provider::Anthropic => "https://platform.claude.com/settings/keys",
+            Provider::OpenAi => "https://platform.openai.com/api-keys",
+        }
+    }
+
+    /// Nombre de la entrada en el Llavero.
+    fn keyring_user(self) -> &'static str {
+        match self {
+            Provider::Anthropic => "anthropic-api-key",
+            Provider::OpenAi => "openai-api-key",
+        }
+    }
+}
+
+// ============================================================== Llavero
+
+fn entry(p: Provider) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYRING_SERVICE, p.keyring_user()).map_err(|e| format!("no se puede abrir el Llavero: {e}"))
+}
+
+/// Token guardado del proveedor (None si no hay o no se puede leer).
+pub fn load_token(p: Provider) -> Option<String> {
+    entry(p).ok()?.get_password().ok().filter(|t| !t.trim().is_empty())
+}
+
+pub fn save_token(p: Provider, token: &str) -> Result<(), String> {
+    entry(p)?.set_password(token).map_err(|e| format!("no se pudo guardar en el Llavero: {e}"))
+}
+
+pub fn delete_token(p: Provider) -> Result<(), String> {
+    match entry(p)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(format!("no se pudo borrar del Llavero: {e}")),
+    }
+}
+
+// ============================================================== formato
+
+/// Limpia lo pegado: espacios, saltos de línea y comillas alrededor.
+pub fn clean(token: &str) -> String {
+    token.trim().trim_matches(|c| c == '"' || c == '\'').trim().to_owned()
+}
+
+/// Versión para enseñar en pantalla: el principio y los 4 últimos caracteres.
+pub fn mask(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    if chars.len() <= 12 {
+        return "••••".into();
+    }
+    let head: String = chars[..7].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// Problema evidente con el token pegado, antes de mandarlo a ningún sitio.
+pub fn format_problem(p: Provider, token: &str) -> Option<String> {
+    if token.is_empty() {
+        return Some("Pega primero el token.".into());
+    }
+    if token.chars().any(char::is_whitespace) {
+        return Some("El token no puede llevar espacios: revisa que se haya copiado entero.".into());
+    }
+    match p {
+        Provider::Anthropic if token.starts_with("sk-") && !token.starts_with("sk-ant-") => {
+            Some("Ese parece un token de OpenAI: elige OpenAI arriba.".into())
+        }
+        Provider::OpenAi if token.starts_with("sk-ant-") => Some("Ese es un token de Anthropic: elige Anthropic arriba.".into()),
+        _ if !token.starts_with(p.key_prefix()) => {
+            Some(format!("Los tokens de {} empiezan por «{}».", p.name(), p.key_prefix()))
+        }
+        _ => None,
+    }
+}
+
+// ============================================================== comprobar
+
+/// Resultado de comprobar un token: Ok con un texto para el usuario, o Err
+/// con lo que ha fallado.
+pub type CheckResult = Result<String, String>;
+
+/// Comprueba el token en un hilo aparte. El resultado llega por el canal;
+/// `on_done` se llama al terminar (para pedir que se repinte la ventana).
+pub fn check(p: Provider, token: String, on_done: impl FnOnce() + Send + 'static) -> mpsc::Receiver<CheckResult> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt.block_on(async {
+                match p {
+                    Provider::Anthropic => check_anthropic(token).await,
+                    Provider::OpenAi => check_openai(token).await,
+                }
+            }),
+            Err(e) => Err(format!("no se pudo preparar la conexión: {e}")),
+        };
+        let _ = tx.send(res);
+        on_done();
+    });
+    rx
+}
+
+async fn check_anthropic(token: String) -> CheckResult {
+    use anthropic::types::models::ModelListParams;
+    use anthropic::{ApiErrorKind, CallError};
+
+    let client = anthropic::Client::builder()
+        .api_key(token)
+        .timeout(Duration::from_secs(20))
+        .max_retries(1)
+        .build()
+        .map_err(|e| format!("el token no es válido: {e}"))?;
+    match client.models().list(ModelListParams::new()).await {
+        Ok(page) => Ok(format!("Token válido: tu cuenta tiene acceso a {} modelos de Claude.", page.data.len())),
+        Err(CallError::Api(e)) => Err(match e.kind() {
+            ApiErrorKind::Authentication => "Anthropic dice que el token no es válido (o se ha revocado).".into(),
+            ApiErrorKind::PermissionDenied => "El token es válido pero no tiene permiso para usar la API.".into(),
+            ApiErrorKind::RateLimit => "Demasiadas peticiones seguidas: prueba otra vez en un momento.".into(),
+            _ => format!("Anthropic ha respondido con un error: {e}"),
+        }),
+        Err(CallError::Timeout(_)) => Err("Anthropic no ha respondido a tiempo.".into()),
+        Err(CallError::Connection(_)) => Err("No hay conexión con Anthropic (¿hay Internet?).".into()),
+        Err(e) => Err(format!("no se pudo comprobar: {e}")),
+    }
+}
+
+async fn check_openai(token: String) -> CheckResult {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("no se pudo preparar la conexión: {e}"))?;
+    let resp = client
+        .get("https://api.openai.com/v1/models")
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| if e.is_timeout() { "OpenAI no ha respondido a tiempo.".to_owned() } else { "No hay conexión con OpenAI (¿hay Internet?).".to_owned() })?;
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    match status {
+        200 => {
+            let n = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("data").and_then(|d| d.as_array()).map(Vec::len))
+                .unwrap_or(0);
+            Ok(format!("Token válido: tu cuenta tiene acceso a {n} modelos de OpenAI."))
+        }
+        401 => Err("OpenAI dice que el token no es válido (o se ha revocado).".into()),
+        403 => Err("El token es válido pero no tiene permiso para usar la API.".into()),
+        429 => Err("Demasiadas peticiones o sin saldo: revisa tu cuenta de OpenAI.".into()),
+        s => Err(format!("OpenAI ha respondido con el código {s}.")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limpia_lo_pegado() {
+        assert_eq!(clean("  \"sk-ant-abc\"\n"), "sk-ant-abc");
+        assert_eq!(clean("'sk-abc' "), "sk-abc");
+    }
+
+    #[test]
+    fn enmascara() {
+        assert_eq!(mask("sk-ant-api03-abcdefghijWXYZ"), "sk-ant-…WXYZ");
+        assert_eq!(mask("corto"), "••••");
+    }
+
+    #[test]
+    fn detecta_el_proveedor_equivocado() {
+        assert!(format_problem(Provider::Anthropic, "sk-ant-api03-xxxx").is_none());
+        assert!(format_problem(Provider::OpenAi, "sk-proj-xxxx").is_none());
+        assert!(format_problem(Provider::Anthropic, "sk-proj-xxxx").unwrap().contains("OpenAI"));
+        assert!(format_problem(Provider::OpenAi, "sk-ant-xxxx").unwrap().contains("Anthropic"));
+        assert!(format_problem(Provider::OpenAi, "hola").is_some());
+        assert!(format_problem(Provider::OpenAi, "").is_some());
+        assert!(format_problem(Provider::Anthropic, "sk-ant-a b").is_some());
+    }
+
+    #[test]
+    fn ajustes_antiguos_sin_proveedor() {
+        // Un ajustes.json de antes de la IA: el proveedor toma su valor por defecto.
+        let s: crate::ink::InkSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.ai_provider, Provider::Anthropic);
+    }
+}
+
+#[cfg(test)]
+mod red {
+    use super::*;
+
+    /// Habla con los proveedores de verdad (con un token falso): `cargo test -p pizarra token_falso -- --ignored`.
+    #[test]
+    #[ignore]
+    fn token_falso_se_rechaza() {
+        for (p, t) in [(Provider::Anthropic, "sk-ant-api03-falso"), (Provider::OpenAi, "sk-proj-falso")] {
+            let res = check(p, t.into(), || {}).recv().unwrap();
+            println!("{p:?}: {res:?}");
+            assert!(res.unwrap_err().contains("no es válido"));
+        }
+    }
+}

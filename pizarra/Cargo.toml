@@ -21,6 +21,17 @@ zip = { version = "9.10.0", default-features = false, features = ["deflate-flate
 # Comprimir (zlib) los iconos que el PDF lleva como imagen con transparencia.
 # Es la misma versión que ya usa `zip` por dentro: no añade peso.
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# --- IA (ver src/ai.rs) -------------------------------------------------------
+# SDK oficial de Claude (Anthropic). Es asíncrono: corre en un hilo aparte con
+# su propio tokio, para no bloquear la ventana.
+anthropic = { version = "0.3.0", default-features = false, features = ["rustls"] }
+tokio = { version = "1.54.2", features = ["rt"] }
+# OpenAI no tiene SDK oficial en Rust: HTTP directo con el mismo reqwest que ya
+# trae el SDK de Anthropic (no añade peso).
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# Guardar los tokens en el Llavero de macOS / Administrador de credenciales de
+# Windows, nunca en un archivo.
+keyring = "4.2.0"
 
 # Dibujar las páginas de un PDF con el motor nativo de macOS (Quartz).
 # Son las mismas versiones que ya trae eframe/winit, así que no añaden peso.
