@@ -64,6 +64,8 @@ pub struct InkSettings {
     pub touch_sensitivity: f32,
     /// Ignorar el táctil mientras el lápiz está cerca (la palma).
     pub palm_rejection: bool,
+    /// Qué hace cada gesto de varios dedos.
+    pub gestures: crate::gestures::GestureMap,
 }
 
 impl Default for InkSettings {
@@ -87,6 +89,7 @@ impl Default for InkSettings {
             pressure_threshold: 0.02,
             touch_sensitivity: 2400.0,
             palm_rejection: true,
+            gestures: Default::default(),
         }
     }
 }

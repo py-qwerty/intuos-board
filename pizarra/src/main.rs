@@ -5,6 +5,7 @@ use eframe::egui;
 mod app;
 mod background;
 mod ink;
+mod gestures;
 mod model;
 mod pen;
 mod theme;

@@ -5,6 +5,7 @@ use crate::ink::{self, InkBuilder, InkSettings, Transform};
 use crate::model::*;
 use crate::theme::{self, ACCENT, Glass, Icon};
 use crate::pen::{self, PenReader, PenSample};
+use crate::gestures::{Action, TouchEvent};
 use crate::touch::{self, TouchPad};
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, Event, FontId, Key, PointerButton, Pos2, Rect, Sense,
@@ -126,6 +127,10 @@ pub struct Pizarra {
     pen_pan_last: Option<Pos2>,
     /// Última vez (segundos) que el lápiz estuvo cerca: rechazo de palma.
     pen_last_near: f64,
+    /// Elemento que se está moviendo con 3 dedos.
+    touch_drag_start: Option<usize>,
+    /// Modo foco: paneles ocultos.
+    focus: bool,
     show_touch_debug: bool,
 
     textures: HashMap<u64, TextureHandle>,
@@ -166,6 +171,8 @@ impl Pizarra {
             pen_down: false,
             pen_pan_last: None,
             pen_last_near: f64::MIN,
+            focus: false,
+            touch_drag_start: None,
             show_touch_debug: false,
             textures: HashMap::new(),
             file: None,
@@ -396,6 +403,9 @@ impl Pizarra {
     // ---------------------------------------------------------------- paneles de cristal
 
     fn floating_ui(&mut self, ctx: &egui::Context, now: f64, center: Pos2, view_w: f32) {
+        if self.focus {
+            return;
+        }
         let g = self.glass();
 
         // Barra de herramientas (arriba, centrada)
@@ -571,6 +581,8 @@ impl Pizarra {
                     p.rect_filled(rect, 10.0, self.doc.background.paper.color());
                     preview_stroke(&p, rect, &self.ink, ink_color);
                     ui.add_space(8.0);
+                    let max_h = (ctx.content_rect().height() - 240.0).max(200.0);
+                    egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
 
                     let section = |ui: &mut egui::Ui, t: &str| {
                         ui.add_space(4.0);
@@ -615,6 +627,33 @@ impl Pizarra {
                         .on_hover_text("Menos = curvas más finas; más = más rápido con miles de trazos.");
                     ui.checkbox(&mut self.ink.low_latency, "Baja latencia sin vsync (al reiniciar)");
                     ui.checkbox(&mut self.ink.show_perf, "Mostrar rendimiento");
+
+                    section(ui, "Gestos del táctil");
+                    ui.label(egui::RichText::new("1 dedo mueve · 2 dedos mueven y hacen zoom").size(11.0).color(g.dim()));
+                    let gm = &mut self.ink.gestures;
+                    egui::Grid::new("gestures-grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                        for (name, act) in gm.rows() {
+                            ui.label(egui::RichText::new(name).color(g.fg()));
+                            egui::ComboBox::from_id_salt(name).width(170.0).selected_text(act.label()).show_ui(ui, |ui| {
+                                for a in Action::ALL {
+                                    ui.selectable_value(act, a, a.label());
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                    ui.checkbox(&mut gm.drag3_moves_selection, "Arrastrar con 3 dedos mueve lo seleccionado");
+                    ui.add(egui::Slider::new(&mut gm.swipe_step, 0.05..=0.3).text("recorrido por paso"))
+                        .on_hover_text("Cuánto hay que deslizar para que cuente un paso (y para repetirlo).");
+                    ui.horizontal(|ui| {
+                        if g.text_button(ui, "Activar todos los gestos").clicked() {
+                            gm.preset_all();
+                        }
+                        if g.text_button(ui, "Solo deshacer/rehacer").clicked() {
+                            *gm = Default::default();
+                        }
+                    });
+                    });
                 });
             });
 
@@ -721,6 +760,72 @@ impl Pizarra {
                     ui.checkbox(&mut self.show_touch_debug, "Ver paquetes táctiles");
                 });
             });
+    }
+
+    fn move_item(&mut self, i: usize, d: Vec2) {
+        match self.doc.items.get_mut(i) {
+            Some(Item::Stroke(s)) => {
+                s.points.iter_mut().for_each(|q| {
+                    q.x += d.x;
+                    q.y += d.y;
+                });
+                s.cache = Default::default();
+            }
+            Some(Item::Text(t)) => {
+                t.pos[0] += d.x;
+                t.pos[1] += d.y;
+            }
+            Some(Item::Image(im)) => {
+                im.pos[0] += d.x;
+                im.pos[1] += d.y;
+            }
+            None => {}
+        }
+        self.dirty = true;
+    }
+
+    /// Ejecuta la acción asociada a un gesto y lo anuncia brevemente.
+    fn run_action(&mut self, ctx: &egui::Context, a: Action, now: f64) {
+        let step = |i: usize, n: usize, fwd: bool| if fwd { (i + 1) % n } else { (i + n - 1) % n };
+        match a {
+            Action::Nothing => return,
+            Action::Undo => self.undo(),
+            Action::Redo => self.redo(),
+            Action::NextTool | Action::PrevTool => {
+                let i = Tool::ALL.iter().position(|t| *t == self.tool).unwrap_or(0);
+                self.tool = Tool::ALL[step(i, Tool::ALL.len(), a == Action::NextTool)];
+                self.builder = None;
+            }
+            Action::NextColor | Action::PrevColor => {
+                let i = PALETTE.iter().position(|c| *c == self.color).unwrap_or(0);
+                self.color = PALETTE[step(i, PALETTE.len(), a == Action::NextColor)];
+            }
+            Action::NextPaper | Action::PrevPaper => {
+                let mut bg = self.doc.background;
+                let i = Paper::ALL.iter().position(|p| *p == bg.paper).unwrap_or(0);
+                bg.paper = Paper::ALL[step(i, Paper::ALL.len(), a == Action::NextPaper)];
+                self.set_background(ctx, bg);
+            }
+            Action::NextPattern => {
+                let mut bg = self.doc.background;
+                let i = Pattern::ALL.iter().position(|p| *p == bg.pattern).unwrap_or(0);
+                bg.pattern = Pattern::ALL[step(i, Pattern::ALL.len(), true)];
+                self.set_background(ctx, bg);
+            }
+            Action::ToggleFocus => {
+                self.focus = !self.focus;
+                self.popup = Popup::None;
+            }
+            Action::FitAll => self.fit_all(),
+            Action::Zoom100 => {
+                let c = self.canvas_rect.center();
+                self.zoom_at(c, 1.0 / self.zoom);
+            }
+        }
+        if !self.focus {
+            self.flash(a.label(), now);
+        }
+        ctx.request_repaint();
     }
 
     fn fit_all(&mut self) {
@@ -862,7 +967,27 @@ impl Pizarra {
             self.pen_last_near = now;
         }
         let pen_near = self.ink.palm_rejection && now - self.pen_last_near < 0.4;
+        self.touch.swipe_step = self.ink.gestures.swipe_step;
         let g = self.touch.poll(pen_near);
+        if self.ink.gestures.drag3_moves_selection && g.drag3 != Vec2::ZERO {
+            if let Some(i) = self.selected {
+                if self.touch_drag_start.is_none() {
+                    self.checkpoint();
+                    self.touch_drag_start = Some(i);
+                }
+                self.move_item(i, g.drag3 / self.zoom);
+            }
+        }
+        if self.touch.fingers == 0 {
+            self.touch_drag_start = None;
+        }
+        for e in &g.events {
+            if self.ink.gestures.drag3_moves_selection && self.selected.is_some() && matches!(e, TouchEvent::Swipe(3, _)) {
+                continue; // con 3 dedos se está moviendo la selección
+            }
+            let a = self.ink.gestures.action(*e);
+            self.run_action(&ctx, a, now);
+        }
         if g.pan != Vec2::ZERO {
             self.offset += g.pan;
         }
@@ -1391,6 +1516,7 @@ impl Pizarra {
             if pressed(Key::Escape) {
                 self.selected = None;
                 self.popup = Popup::None;
+                self.focus = false;
             }
         }
     }

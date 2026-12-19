@@ -52,4 +52,5 @@ mensajes desde el byte 2:
 
 - 1 dedo: mover el lienzo.
 - 2 dedos: mover y pellizcar para el zoom.
+- Toques, deslizamientos y pellizcos de 2 a 4 dedos, cada uno con una acción configurable en ☰ → Ajustes del trazo → Gestos del táctil. Por defecto: toque de 2 dedos = deshacer, toque de 3 dedos = rehacer. Con 3 o más dedos el lienzo no se mueve.
 - Rechazo de palma: con el lápiz cerca o dibujando, y hasta 0,4 s después, el táctil se ignora.
