@@ -74,6 +74,8 @@ pub struct InkSettings {
     pub zoom_to_screen_center: bool,
     /// Marca con una cruz el punto hacia el que se hace el zoom mientras se usa el táctil.
     pub show_touch_cross: bool,
+    /// Inercia al soltar los dedos (0 = se para en seco; 1 = desliza mucho).
+    pub inertia: f32,
     /// Qué hace cada gesto de varios dedos.
     pub gestures: crate::gestures::GestureMap,
 }
@@ -104,6 +106,7 @@ impl Default for InkSettings {
             palm_size: 12,
             zoom_to_screen_center: true,
             show_touch_cross: true,
+            inertia: 0.0,
             gestures: Default::default(),
         }
     }

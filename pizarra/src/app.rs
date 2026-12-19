@@ -131,6 +131,12 @@ pub struct Pizarra {
     touch_center: Option<Pos2>,
     /// Hasta cuándo se ve la cruz (segundos).
     cross_until: f64,
+    /// Velocidad del lienzo (px/s) para la inercia propia.
+    pan_vel: Vec2,
+    /// Se puede deslizar: los dedos se han levantado.
+    glide: bool,
+    /// El último movimiento vino del táctil de la tableta (si no, del trackpad).
+    pan_from_tablet: bool,
     /// Modo foco: paneles ocultos.
     focus: bool,
     /// Modo debug: mapa de la tableta, lápiz, dedos, palmas, eventos.
@@ -178,6 +184,9 @@ impl Pizarra {
             pen_last_near: f64::MIN,
             touch_center: None,
             cross_until: f64::MIN,
+            pan_vel: Vec2::ZERO,
+            glide: false,
+            pan_from_tablet: false,
             focus: false,
             debug: false,
             last_buttons: 0,
@@ -623,6 +632,8 @@ impl Pizarra {
                     ui.add(egui::Slider::new(&mut self.ink.touch_sensitivity, 500.0..=8000.0).logarithmic(true).text("velocidad del táctil"));
                     ui.checkbox(&mut self.ink.zoom_to_screen_center, "Zoom hacia el centro de la pantalla (si no, hacia los dedos)");
                     ui.checkbox(&mut self.ink.show_touch_cross, "Marcar con una cruz el centro del zoom");
+                    ui.add(egui::Slider::new(&mut self.ink.inertia, 0.0..=1.0).text("inercia al soltar"))
+                        .on_hover_text("0 = el lienzo se para en seco al levantar los dedos (tableta y trackpad). Súbelo para que siga deslizando.");
                     ui.checkbox(&mut self.ink.palm_rejection, "Ignorar el táctil con el lápiz cerca");
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Apoyo la mano a la").color(g.fg()));
@@ -1108,14 +1119,37 @@ impl Pizarra {
 
         // --- Trackpad del Mac: igual que el táctil de la tableta.
         // Dos dedos = mover, pellizcar (o ⌘/Ctrl + rueda) = zoom.
+        // Se usan los eventos crudos, sin el suavizado de egui ni la inercia
+        // de macOS (eventos "Momentum"): la inercia, si se quiere, es la propia.
+        let mut manual_pan = Vec2::ZERO;
+        let mut fingers_lifted = false;
         if response.hovered() {
-            let (zoom_delta, scroll) = ctx.input(|i| (i.zoom_delta(), i.smooth_scroll_delta()));
+            let (zoom_delta, scroll) = ctx.input(|i| {
+                let mut d = Vec2::ZERO;
+                for e in &i.events {
+                    if let Event::MouseWheel { unit, delta, source, modifiers, phase } = e {
+                        if matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
+                            fingers_lifted = true;
+                        }
+                        if *source == egui::MouseWheelSource::Momentum || modifiers.command || modifiers.ctrl {
+                            continue;
+                        }
+                        d += match unit {
+                            egui::MouseWheelUnit::Point => *delta,
+                            egui::MouseWheelUnit::Line => *delta * 40.0,
+                            egui::MouseWheelUnit::Page => *delta * rect.height(),
+                        };
+                    }
+                }
+                (i.zoom_delta(), d)
+            });
             if zoom_delta != 1.0 || scroll != Vec2::ZERO {
                 let anchor = if self.ink.zoom_to_screen_center { rect.center() } else { pointer.unwrap_or(rect.center()) };
                 if zoom_delta != 1.0 {
                     self.zoom_at(anchor, zoom_delta);
                 } else {
                     self.offset += scroll;
+                    manual_pan += scroll;
                 }
                 self.touch_center = Some(anchor);
                 self.cross_until = now + 0.3;
@@ -1145,8 +1179,34 @@ impl Pizarra {
             }
             self.run_action(&ctx, a, now);
         }
+        if manual_pan != Vec2::ZERO {
+            self.pan_from_tablet = false;
+        }
         if g.pan != Vec2::ZERO {
             self.offset += g.pan;
+            manual_pan += g.pan;
+            self.pan_from_tablet = true;
+        }
+
+        // --- Inercia propia (0 = ninguna)
+        let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
+        if manual_pan != Vec2::ZERO {
+            self.pan_vel = self.pan_vel * 0.5 + manual_pan / dt * 0.5;
+            self.glide = false;
+        } else if self.touch.fingers > 0 && g.center.is_none() && self.touch.status() == touch::STATUS_RECEIVING && self.touch_center.is_some() {
+            self.pan_vel = Vec2::ZERO; // dedos quietos sobre la tableta
+        }
+        let lifted = if self.pan_from_tablet { self.touch.fingers == 0 && g.zoom == 1.0 } else { fingers_lifted };
+        if lifted && manual_pan == Vec2::ZERO {
+            self.glide = true;
+        }
+        if self.ink.inertia > 0.0 && self.glide && manual_pan == Vec2::ZERO && self.pan_vel.length() > 15.0 {
+            self.offset += self.pan_vel * dt;
+            // Constante de tiempo: hasta ~0,8 s con la inercia al máximo.
+            self.pan_vel *= (-dt / (self.ink.inertia * 0.8)).exp();
+            ctx.request_repaint();
+        } else if manual_pan == Vec2::ZERO && (self.glide || self.ink.inertia == 0.0) {
+            self.pan_vel = Vec2::ZERO;
         }
         let to_screen = |(x, y): (f32, f32)| pos2(rect.min.x + x * rect.width(), rect.min.y + y * rect.height());
         if let Some(c) = g.center {
