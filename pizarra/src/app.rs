@@ -618,6 +618,8 @@ impl Pizarra {
                     ui.add(egui::Slider::new(&mut self.ink.pressure_threshold, 0.0..=0.3).text("umbral de presión"))
                         .on_hover_text("Presión mínima para que cuente; súbelo si al rozar ya pinta.");
                     ui.add(egui::Slider::new(&mut self.ink.touch_sensitivity, 500.0..=8000.0).logarithmic(true).text("velocidad del táctil"));
+                    ui.checkbox(&mut self.ink.zoom_to_screen_center, "Zoom hacia el centro de la pantalla (si no, hacia los dedos)");
+                    ui.checkbox(&mut self.ink.show_touch_cross, "Marcar con una cruz el centro del zoom");
                     ui.checkbox(&mut self.ink.palm_rejection, "Ignorar el táctil con el lápiz cerca");
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Apoyo la mano a la").color(g.fg()));
@@ -1139,16 +1141,18 @@ impl Pizarra {
         }
         let to_screen = |(x, y): (f32, f32)| pos2(rect.min.x + x * rect.width(), rect.min.y + y * rect.height());
         if let Some(c) = g.center {
-            self.touch_center = Some(to_screen(c));
+            // La cruz marca el punto hacia el que se hace el zoom.
+            self.touch_center = Some(if self.ink.zoom_to_screen_center { rect.center() } else { to_screen(c) });
         }
-        if self.touch.fingers == 0 || pen_near {
+        if self.touch.fingers == 0 || pen_near || !self.ink.show_touch_cross {
             self.touch_center = None;
         }
         if g.zoom != 1.0 {
-            let anchor = g
-                .zoom_center
-                .map(|(x, y)| pos2(rect.min.x + x * rect.width(), rect.min.y + y * rect.height()))
-                .unwrap_or(rect.center());
+            let anchor = if self.ink.zoom_to_screen_center {
+                rect.center()
+            } else {
+                g.zoom_center.map(to_screen).unwrap_or(rect.center())
+            };
             self.zoom_at(anchor, g.zoom);
         }
 

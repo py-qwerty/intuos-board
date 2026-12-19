@@ -70,6 +70,10 @@ pub struct InkSettings {
     pub palm_margin: f32,
     /// Tamaño (ancho + alto) a partir del cual un contacto es palma.
     pub palm_size: u8,
+    /// El zoom con los dedos se hace hacia el centro de la pantalla (si no, hacia los dedos).
+    pub zoom_to_screen_center: bool,
+    /// Marca con una cruz el punto hacia el que se hace el zoom mientras se usa el táctil.
+    pub show_touch_cross: bool,
     /// Qué hace cada gesto de varios dedos.
     pub gestures: crate::gestures::GestureMap,
 }
@@ -98,6 +102,8 @@ impl Default for InkSettings {
             palm_side: crate::touch::PalmSide::Right,
             palm_margin: 0.08,
             palm_size: 12,
+            zoom_to_screen_center: true,
+            show_touch_cross: true,
             gestures: Default::default(),
         }
     }
