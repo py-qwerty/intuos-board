@@ -160,6 +160,13 @@ pub struct Pizarra {
     /// El clic (o el toque del lápiz) que cerró un panel no debe pintar:
     /// se ignora la herramienta hasta que se suelte.
     swallow_press: bool,
+    /// Se usó la tableta (lápiz o táctil): la flecha del ratón queda oculta
+    /// hasta que se vuelva a mover el ratón o el trackpad de verdad.
+    tablet_mode: bool,
+    /// Última posición real del ratón y cuánto se ha movido desde que se
+    /// entró en modo tableta (para no salir por un temblor de 1 px).
+    mouse_last: Option<Pos2>,
+    mouse_travel: f32,
     /// Velocidad del lienzo (px/s) para la inercia propia.
     pan_vel: Vec2,
     /// Se puede deslizar: los dedos se han levantado.
@@ -216,6 +223,9 @@ impl Pizarra {
             canvas_hovered: false,
             fit_on_next_frame: false,
             swallow_press: false,
+            tablet_mode: false,
+            mouse_last: None,
+            mouse_travel: 0.0,
             pan_vel: Vec2::ZERO,
             glide: false,
             pan_from_tablet: false,
@@ -2439,8 +2449,27 @@ impl eframe::App for Pizarra {
         // El ratón o el trackpad del Mac (un dedo) movieron la flecha de verdad
         // (los movimientos del lápiz se añaden más abajo): fuera la cruz, se ve
         // la flecha.
-        if !self.pen.in_range() && raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_))) {
-            self.touch_center = None;
+        if !self.pen.in_range() {
+            for e in &raw.events {
+                if let egui::Event::PointerMoved(p) = e {
+                    if let Some(l) = self.mouse_last {
+                        self.mouse_travel += (*p - l).length();
+                    }
+                    self.mouse_last = Some(*p);
+                }
+            }
+            if self.mouse_travel > 4.0 {
+                self.tablet_mode = false;
+                self.touch_center = None;
+            }
+        }
+        if self.tablet_mode {
+            // Mientras se usa la tableta no cuenta lo que se mueva el ratón.
+            if self.pen.in_range() || self.touch.fingers > 0 {
+                self.mouse_travel = 0.0;
+            }
+        } else {
+            self.mouse_travel = 0.0;
         }
         let samples = self.pen.drain();
         if samples.is_empty() {
@@ -2526,11 +2555,16 @@ impl eframe::App for Pizarra {
         self.handle_global_input(&ctx, now, center, view_w);
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas(ui, now));
         self.floating_ui(&ctx, now, center, view_w);
-        // La flecha del ratón se esconde solo mientras se usa la tableta (lápiz
-        // cerca, dedos en el táctil o la cruz visible). Con el ratón o el
-        // trackpad del Mac se ve siempre.
-        let using_tablet = self.pen.in_range() || self.touch.fingers > 0 || self.touch_center.is_some();
-        if using_tablet {
+        // La flecha del ratón desaparece en cuanto se usa la tableta (lápiz o
+        // táctil) y no vuelve hasta que se mueva el ratón o el trackpad del Mac.
+        // Con la cruz del zoom visible tampoco se ve.
+        if self.pen.in_range() || self.touch.fingers > 0 {
+            if !self.tablet_mode {
+                self.mouse_travel = 0.0;
+            }
+            self.tablet_mode = true;
+        }
+        if self.tablet_mode || self.touch_center.is_some() {
             ctx.set_cursor_icon(CursorIcon::None);
         }
         if self.debug {
