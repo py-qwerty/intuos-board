@@ -89,6 +89,7 @@ impl Pizarra {
         let mut check: Option<String> = None;
         let mut delete = false;
         let mut choose: Option<Provider> = None;
+        let mut model: Option<&'static str> = None;
         let active = self.ink.ai_provider;
         let busy = self.ai.checking.is_some();
 
@@ -189,6 +190,22 @@ impl Pizarra {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new(m).color(if *ok { green } else { red }));
                     }
+                    // Modelo de Claude.
+                    if active == Provider::Anthropic {
+                        ui.add_space(14.0);
+                        ui.label(egui::RichText::new("Modelo de Claude").size(12.5).color(g.dim()));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for m in &ai::CLAUDE_MODELS {
+                                let on = ai::claude_model(&self.ink.ai_claude_model).id == m.id;
+                                if ui.selectable_label(on, m.name).on_hover_text(format!("{}\n{} por millón de tokens (entrada / salida)", m.note, m.price)).clicked() && !on {
+                                    model = Some(m.id);
+                                }
+                            }
+                        });
+                        let m = ai::claude_model(&self.ink.ai_claude_model);
+                        ui.label(egui::RichText::new(format!("{} · {} por millón de tokens", m.note, m.price)).size(12.0).color(g.dim()));
+                    }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -204,6 +221,10 @@ impl Pizarra {
             self.ai.input.clear();
             self.ai.reveal = false;
             self.ai.msg = None;
+        }
+        if let Some(id) = model {
+            self.ink.ai_claude_model = id.to_owned();
+            self.ink.save();
         }
         if save {
             self.ai_save(ctx);

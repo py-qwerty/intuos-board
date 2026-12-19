@@ -105,7 +105,8 @@ impl Pizarra {
             return;
         };
         let c = ctx.clone();
-        let rx = ai::ask_claude_json(token, cleanup::SYSTEM.to_owned(), req.prompt.clone(), req.png.clone(), cleanup::schema(), move || {
+        let model = ai::claude_model(&self.ink.ai_claude_model);
+        let rx = ai::ask_claude_json(token, model, cleanup::SYSTEM.to_owned(), req.prompt.clone(), req.png.clone(), cleanup::schema(), move || {
             c.request_repaint()
         });
         self.cleanup.running = Some((req, zone, rx, now));
@@ -164,7 +165,8 @@ impl Pizarra {
             // Borde que «respira» mientras se espera.
             let a = 0.45 + 0.35 * ((now - t0) * 3.0).sin() as f32;
             painter.rect_stroke(r, 8.0, EStroke::new(2.0, ACCENT.linear_multiply(a)), egui::StrokeKind::Middle);
-            banner(&format!("Claude está pasando a limpio el dibujo… {:.0} s", now - t0));
+            let model = ai::claude_model(&self.ink.ai_claude_model).name;
+            banner(&format!("Claude {model} está pasando a limpio el dibujo… {:.0} s", now - t0));
         }
     }
 }

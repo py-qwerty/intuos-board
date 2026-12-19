@@ -200,14 +200,38 @@ async fn check_openai(token: String) -> CheckResult {
 
 // ============================================================== pedir JSON
 
-/// Modelo de Claude que se usa para las funciones de IA.
-pub const CLAUDE_MODEL: &str = "claude-opus-5-5";
+/// Un modelo de Claude que se puede elegir.
+pub struct ClaudeModel {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Precio por millón de tokens: entrada / salida.
+    pub price: &'static str,
+    pub note: &'static str,
+    /// Admite el modelo de respaldo del servidor (`fallbacks`) si un filtro
+    /// de seguridad rechaza la petición. Haiku no.
+    pub fallbacks: bool,
+}
+
+/// Modelos que se ofrecen. El primero es el recomendado (y el de por defecto).
+pub const CLAUDE_MODELS: [ClaudeModel; 4] = [
+    ClaudeModel { id: "claude-opus-5-5", name: "Opus 5.5", price: "4 $ / 20 $", note: "Recomendado: buen equilibrio entre calidad y precio.", fallbacks: true },
+    ClaudeModel { id: "claude-sonnet-5-5", name: "Sonnet 5.5", price: "2 $ / 10 $", note: "La mitad de precio y más rápido; algo menos fino con la letra a mano.", fallbacks: true },
+    ClaudeModel { id: "claude-haiku-5-5", name: "Haiku 5.5", price: "0,10 $ / 0,50 $", note: "Casi gratis, pero falla más con diagramas complicados.", fallbacks: false },
+    ClaudeModel { id: "claude-fable-5-2", name: "Fable 5.2", price: "8 $ / 40 $", note: "El más capaz, y el más caro y lento.", fallbacks: true },
+];
+
+/// El modelo con ese id, o el recomendado si no es ninguno de la lista
+/// (p. ej. un ajustes.json con un modelo que ya no se ofrece).
+pub fn claude_model(id: &str) -> &'static ClaudeModel {
+    CLAUDE_MODELS.iter().find(|m| m.id == id).unwrap_or(&CLAUDE_MODELS[0])
+}
 
 /// Pide a Claude una respuesta JSON que cumpla `schema`, mandándole una
 /// imagen PNG y un texto. Va en un hilo aparte, como `check`. Devuelve el
 /// JSON tal cual (texto) o un mensaje de error para el usuario.
 pub fn ask_claude_json(
     token: String,
+    model: &'static ClaudeModel,
     system: String,
     text: String,
     png: Vec<u8>,
@@ -217,7 +241,7 @@ pub fn ask_claude_json(
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let res = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(rt) => rt.block_on(claude_json(token, system, text, png, schema)),
+            Ok(rt) => rt.block_on(claude_json(token, model, system, text, png, schema)),
             Err(e) => Err(format!("no se pudo preparar la conexión: {e}")),
         };
         let _ = tx.send(res);
@@ -226,7 +250,7 @@ pub fn ask_claude_json(
     rx
 }
 
-async fn claude_json(token: String, system: String, text: String, png: Vec<u8>, schema: serde_json::Value) -> Result<String, String> {
+async fn claude_json(token: String, model: &ClaudeModel, system: String, text: String, png: Vec<u8>, schema: serde_json::Value) -> Result<String, String> {
     use anthropic::types::beta::messages::{
         BetaBase64ImageSourceMediaType, BetaContentBlock, BetaContentBlockParam, BetaFallbacksParam, BetaImageBlockParam,
         BetaJsonOutputFormat, BetaMessageParam, BetaOutputConfig, BetaStopReason, MessageCreateParams,
@@ -241,12 +265,13 @@ async fn claude_json(token: String, system: String, text: String, png: Vec<u8>, 
         .map_err(|e| format!("el token no es válido: {e}"))?;
     let content: Vec<BetaContentBlockParam> =
         vec![BetaImageBlockParam::from_bytes(&png, BetaBase64ImageSourceMediaType::Png).into(), BetaContentBlockParam::text(text)];
-    let params = MessageCreateParams::new(CLAUDE_MODEL, [BetaMessageParam::user(content)], 16000)
+    let mut params = MessageCreateParams::new(model.id, [BetaMessageParam::user(content)], 16000)
         .system(system)
-        .output_config(BetaOutputConfig::new().format(BetaJsonOutputFormat::new(schema)))
+        .output_config(BetaOutputConfig::new().format(BetaJsonOutputFormat::new(schema)));
+    if model.fallbacks {
         // Si un filtro de seguridad rechaza la petición, otro modelo la atiende.
-        .add_beta("server-side-fallback-2026-07-01")
-        .fallbacks(BetaFallbacksParam::Default);
+        params = params.add_beta("server-side-fallback-2026-07-01").fallbacks(BetaFallbacksParam::Default);
+    }
     let msg = match client.beta().messages().create(params).await {
         Ok(m) => m,
         Err(CallError::Api(e)) => {
@@ -262,7 +287,7 @@ async fn claude_json(token: String, system: String, text: String, png: Vec<u8>, 
         Err(e) => return Err(format!("no se pudo hablar con Claude: {e}")),
     };
     match msg.stop_reason {
-        Some(BetaStopReason::Refusal) => return Err("Claude no ha querido procesar este dibujo.".into()),
+        Some(BetaStopReason::Refusal) => return Err(format!("Claude {} no ha querido procesar este dibujo.", model.name)),
         Some(BetaStopReason::MaxTokens) => return Err("La respuesta de Claude se ha cortado (dibujo demasiado grande): prueba con una zona más pequeña.".into()),
         _ => {}
     }
@@ -311,9 +336,18 @@ mod tests {
 
     #[test]
     fn ajustes_antiguos_sin_proveedor() {
-        // Un ajustes.json de antes de la IA: el proveedor toma su valor por defecto.
+        // Un ajustes.json de antes de la IA: el proveedor y el modelo toman su valor por defecto.
         let s: crate::ink::InkSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(s.ai_provider, Provider::Anthropic);
+        assert_eq!(s.ai_claude_model, "claude-opus-5-5");
+    }
+
+    #[test]
+    fn modelo_desconocido_cae_en_el_recomendado() {
+        assert_eq!(claude_model("claude-sonnet-5-5").name, "Sonnet 5.5");
+        assert_eq!(claude_model("claude-viejo").id, CLAUDE_MODELS[0].id);
+        // Haiku no admite el modelo de respaldo del servidor.
+        assert!(!claude_model("claude-haiku-5-5").fallbacks);
     }
 }
 

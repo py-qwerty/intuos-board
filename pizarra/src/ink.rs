@@ -148,6 +148,8 @@ pub struct InkSettings {
     /// Proveedor de IA activo. El token NO se guarda aquí sino en el Llavero
     /// (ver `ai.rs`).
     pub ai_provider: crate::ai::Provider,
+    /// Modelo de Claude para las funciones de IA (uno de `ai::CLAUDE_MODELS`).
+    pub ai_claude_model: String,
 }
 
 impl Default for InkSettings {
@@ -189,6 +191,7 @@ impl Default for InkSettings {
             straighten_on_lift: false,
             shape_kind: Default::default(),
             ai_provider: Default::default(),
+            ai_claude_model: crate::ai::CLAUDE_MODELS[0].id.to_owned(),
         }
     }
 }
