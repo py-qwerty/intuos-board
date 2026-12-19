@@ -634,7 +634,7 @@ impl Pizarra {
                     ui.checkbox(&mut self.ink.show_touch_cross, "Marcar con una cruz el centro del zoom");
                     ui.add(egui::Slider::new(&mut self.ink.inertia, 0.0..=1.0).text("inercia al soltar"))
                         .on_hover_text("0 = el lienzo se para en seco al levantar los dedos (tableta y trackpad). Súbelo para que siga deslizando.");
-                    ui.checkbox(&mut self.ink.palm_rejection, "Ignorar el táctil con el lápiz cerca");
+                    ui.checkbox(&mut self.ink.palm_rejection, "Ignorar el táctil con el lápiz sobre el papel");
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Apoyo la mano a la").color(g.fg()));
                         ui.selectable_value(&mut self.ink.palm_side, touch::PalmSide::Right, "derecha");
@@ -1160,7 +1160,13 @@ impl Pizarra {
         self.touch.sensitivity = self.ink.touch_sensitivity;
         // El lápiz manda: con el lápiz cerca, dibujando, o hasta 0,4 s después
         // de alejarlo, los dedos (o la palma apoyada) no mueven el lienzo.
-        if self.pen.in_range() || self.builder.is_some() {
+        // El lápiz manda sobre el táctil solo si su puntero está sobre el papel
+        // (no sobre un panel ni fuera del lienzo).
+        let pen_on_paper = self.pen.in_range()
+            && self.pen_pos.is_some_and(|p| {
+                rect.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l.order == egui::Order::Background)
+            });
+        if pen_on_paper || self.builder.is_some() {
             self.pen_last_near = now;
         }
         let pen_near = self.ink.palm_rejection && now - self.pen_last_near < 0.4;
@@ -1215,7 +1221,7 @@ impl Pizarra {
         }
         // La cruz se queda hasta que se acerca el lápiz o se pinta: la cruz y
         // el puntero del lápiz nunca se ven a la vez.
-        if self.pen.in_range() || self.builder.is_some() || !self.ink.show_touch_cross {
+        if pen_on_paper || self.builder.is_some() || !self.ink.show_touch_cross {
             self.touch_center = None;
         } else if self.ink.zoom_to_screen_center && self.touch_center.is_some() {
             self.touch_center = Some(rect.center()); // sigue en el centro si cambia la ventana

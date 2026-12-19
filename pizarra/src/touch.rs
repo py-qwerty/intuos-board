@@ -236,7 +236,7 @@ impl TouchPad {
             self.mode = match self.session.multi {
                 _ if now.is_empty() => "—",
                 Some(true) => "gesto de 3-4 dedos",
-                _ if ignore => "ignorado (lápiz cerca)",
+                _ if ignore => "ignorado (lápiz sobre el papel)",
                 _ => "mover / zoom",
             };
             self.debug = all
