@@ -7,6 +7,18 @@ APP=dist/Pizarra.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 cp target/release/pizarra "$APP/Contents/MacOS/pizarra"
+
+# Icono: el .icns se fabrica a partir del PNG de 1024 con las herramientas de
+# macOS (sips cambia el tamaño, iconutil junta todos los tamaños).
+mkdir -p "$APP/Contents/Resources"
+SET=$(mktemp -d)/AppIcon.iconset
+mkdir -p "$SET"
+for s in 16 32 128 256 512; do
+  sips -z $s $s pizarra/assets/icono-1024.png --out "$SET/icon_${s}x${s}.png" >/dev/null
+  d=$((s * 2))
+  sips -z $d $d pizarra/assets/icono-1024.png --out "$SET/icon_${s}x${s}@2x.png" >/dev/null
+done
+iconutil -c icns "$SET" -o "$APP/Contents/Resources/AppIcon.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -16,6 +28,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>Pizarra</string>
   <key>CFBundleIdentifier</key><string>io.github.py-qwerty.pizarra</string>
   <key>CFBundleExecutable</key><string>pizarra</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>NSHighResolutionCapable</key><true/>

@@ -47,6 +47,11 @@ fn main() -> eframe::Result {
         },
         viewport: egui::ViewportBuilder::default()
             .with_title("Pizarra")
+            // Icono de la ventana (barra de tareas de Windows; en macOS el del
+            // Dock sale del .icns de la app, pero así también vale sin empaquetar).
+            .with_icon(std::sync::Arc::new(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icono-256.png")).unwrap_or_default(),
+            ))
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([700.0, 450.0])
             .with_drag_and_drop(true)

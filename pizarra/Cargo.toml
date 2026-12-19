@@ -42,5 +42,9 @@ hidapi = { version = "2.6.7", features = ["windows-native"] }
 #  - Win32_UI_Shell: mandar archivos a la Papelera de reciclaje.
 windows = { version = "0.62.2", features = ["Data_Pdf", "Foundation", "Storage_Streams", "Win32_Foundation", "Win32_UI_Shell"] }
 
+# Solo para poner el icono al .exe de Windows (ver build.rs).
+[build-dependencies]
+winresource = "0.1.34"
+
 [dev-dependencies]
 tempfile = "3.27.0"
