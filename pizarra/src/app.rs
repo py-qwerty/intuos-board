@@ -1521,8 +1521,6 @@ impl Pizarra {
                 Tool::Select => self.input_select(&response, &painter, origin),
             }
             match self.tool {
-                // Sin cursor del sistema: se dibuja el propio (un aro del tamaño del trazo).
-                Tool::Pen | Tool::Highlighter if response.hovered() => ctx.set_cursor_icon(CursorIcon::None),
                 Tool::Text if response.hovered() => ctx.set_cursor_icon(CursorIcon::Text),
                 _ => {}
             }
@@ -2438,6 +2436,12 @@ impl eframe::App for Pizarra {
     /// ratón: así funcionan también los botones, el texto y "Mover".
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.pen_frame.clear();
+        // El ratón o el trackpad del Mac (un dedo) movieron la flecha de verdad
+        // (los movimientos del lápiz se añaden más abajo): fuera la cruz, se ve
+        // la flecha.
+        if !self.pen.in_range() && raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_))) {
+            self.touch_center = None;
+        }
         let samples = self.pen.drain();
         if samples.is_empty() {
             return;
@@ -2522,10 +2526,11 @@ impl eframe::App for Pizarra {
         self.handle_global_input(&ctx, now, center, view_w);
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas(ui, now));
         self.floating_ui(&ctx, now, center, view_w);
-        // Sin flecha del ratón: sobre el lienzo nunca (se ven el aro del lápiz
-        // o la cruz); sobre los paneles, solo si no se usa el lápiz ni el táctil.
+        // La flecha del ratón se esconde solo mientras se usa la tableta (lápiz
+        // cerca, dedos en el táctil o la cruz visible). Con el ratón o el
+        // trackpad del Mac se ve siempre.
         let using_tablet = self.pen.in_range() || self.touch.fingers > 0 || self.touch_center.is_some();
-        if (self.canvas_hovered && self.editing_text.is_none()) || using_tablet {
+        if using_tablet {
             ctx.set_cursor_icon(CursorIcon::None);
         }
         if self.debug {
