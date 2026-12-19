@@ -75,7 +75,7 @@ perfect-freehand devuelve un **polígono de contorno** alrededor de los puntos (
 
 ## 3. Mediciones
 
-Prueba: `cargo test --release -p pizarra bench -- --ignored --nocapture`. Usa 1500 trazos de 250 puntos (una página muy llena), con 10 frames de media en un Mac Apple Silicon.
+Prueba: `cargo test --release -p pizarra bench -- --ignored --nocapture`. Usa 1500 trazos de 250 puntos (una página muy llena), con 10 frames de media en un Mac con Apple M5.
 
 | | Tiempo por frame | Triángulos |
 |---|---|---|
