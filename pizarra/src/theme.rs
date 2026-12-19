@@ -88,6 +88,8 @@ pub enum Icon {
     Shapes,
     /// Figuras de diagrama (panel «Figuras»).
     Nodes,
+    /// Herramienta «Conector».
+    Connector,
     Undo,
     Redo,
     Image,
@@ -136,6 +138,13 @@ impl Icon {
                 p.rect_stroke(Rect::from_min_max(at(0.0, 0.04), at(0.46, 0.4)), 2.0, s, egui::StrokeKind::Middle);
                 p.rect_stroke(Rect::from_min_max(at(0.54, 0.6), at(1.0, 0.96)), 2.0, s, egui::StrokeKind::Middle);
                 p.add(Shape::line(vec![at(0.23, 0.4), at(0.23, 0.78), at(0.54, 0.78)], s));
+            }
+            Icon::Connector => {
+                // Un conector en codo: sale de un punto, gira dos veces y
+                // acaba en punta de flecha.
+                p.circle_filled(at(0.1, 0.2), 2.4, c);
+                p.add(Shape::line(vec![at(0.1, 0.2), at(0.5, 0.2), at(0.5, 0.8), at(0.8, 0.8)], s));
+                p.add(Shape::convex_polygon(vec![at(1.0, 0.8), at(0.72, 0.62), at(0.72, 0.98)], c, Stroke::NONE));
             }
             Icon::Undo | Icon::Redo => {
                 let flip = matches!(self, Icon::Redo);

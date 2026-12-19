@@ -150,7 +150,7 @@ pub(super) struct NodesUi {
     props_gesture: bool,
 }
 
-fn rgba(c: [u8; 4]) -> Color32 {
+pub(super) fn rgba(c: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
 }
 
@@ -159,7 +159,7 @@ fn rgba(c: [u8; 4]) -> Color32 {
 ///
 /// Son formas de egui (triángulos y líneas), no texturas: se ven nítidas a
 /// cualquier zoom.
-fn paint_paths(painter: &egui::Painter, paths: &[PathDraw], map: impl Fn(Pos2) -> Pos2, scale: f32) {
+pub(super) fn paint_paths(painter: &egui::Painter, paths: &[PathDraw], map: impl Fn(Pos2) -> Pos2, scale: f32) {
     for p in paths {
         let pts: Vec<Pos2> = p.pts.iter().map(|q| map(*q)).collect();
         if pts.len() < 2 {
@@ -228,7 +228,7 @@ fn paint_thumb(painter: &egui::Painter, r: Rect, preset: &Preset, color: [u8; 4]
 impl Pizarra {
     // ------------------------------------------------------------ utilidades
 
-    fn node_at(&self, i: usize) -> Option<&Node> {
+    pub(super) fn node_at(&self, i: usize) -> Option<&Node> {
         match self.doc.items.get(i) {
             Some(Item::Node(n)) => Some(n),
             _ => None,
@@ -236,12 +236,12 @@ impl Pizarra {
     }
 
     /// La figura seleccionada (si lo seleccionado es una figura).
-    fn selected_node(&self) -> Option<(usize, &Node)> {
+    pub(super) fn selected_node(&self) -> Option<(usize, &Node)> {
         let i = self.selected?;
         self.node_at(i).map(|n| (i, n))
     }
 
-    fn world_rect_to_screen(&self, origin: Pos2, r: Rect) -> Rect {
+    pub(super) fn world_rect_to_screen(&self, origin: Pos2, r: Rect) -> Rect {
         Rect::from_min_max(self.to_screen(origin, r.min), self.to_screen(origin, r.max))
     }
 
@@ -252,6 +252,13 @@ impl Pizarra {
         self.nodes.editing = None;
         self.nodes.guides.clear();
         self.nodes.palette_drag = None;
+        self.edges_reset();
+    }
+
+    /// ¿Se está arrastrando una figura o escribiendo su texto? (Entonces los
+    /// conectores no enseñan sus flechitas de conexión rápida.)
+    pub(super) fn nodes_busy(&self) -> bool {
+        self.nodes.drag.is_some() || self.nodes.editing.is_some()
     }
 
     /// Hueco que el panel «Figuras» ocupa por la izquierda (para apartar los
@@ -329,9 +336,12 @@ impl Pizarra {
     }
 
     /// Después de borrar algo: se van también los trazos escritos sobre una
-    /// nota que ya no existe. Los índices cambian, así que se suelta todo.
+    /// nota que ya no existe, y los conectores enganchados a una figura
+    /// borrada se quedan con ese extremo suelto (o se van, si pierden las
+    /// dos). Los índices cambian, así que se suelta todo.
     pub(super) fn after_items_removed(&mut self) {
         nodes::remove_orphan_strokes(&mut self.doc.items);
+        crate::edges::detach_dead_ends(&mut self.doc.items);
         self.selected = None;
         self.nodes_reset();
     }
@@ -582,7 +592,7 @@ impl Pizarra {
                         }
                         ui.add_space(8.0);
                         ui.label(
-                            egui::RichText::new("Clic: la pone en el centro.  Arrastra: la sueltas donde quieras.\nDespués: doble clic para escribir, tiradores para el tamaño (⇧ mantiene la proporción), ⌥ arrastrando o ⌘D para duplicar.")
+                            egui::RichText::new("Clic: la pone en el centro.  Arrastra: la sueltas donde quieras.\nDespués: doble clic para escribir, tiradores para el tamaño (⇧ mantiene la proporción), ⌥ arrastrando o ⌘D para duplicar.\nPara unirlas: la herramienta «Conector» (C) o las flechitas azules que salen de la figura seleccionada.")
                                 .size(10.5)
                                 .color(g.dim()),
                         );
