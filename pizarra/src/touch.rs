@@ -124,7 +124,12 @@ struct Track {
     /// Recorrido total (fracción de la tableta).
     path: f32,
     moved: bool,
+    /// Ha estado cerca de una palma: es la mano apoyada, no cuenta para toques.
+    near_palm: bool,
 }
+
+/// Un contacto a menos de esto de una palma se considera parte de la mano.
+const NEAR_PALM: f32 = 0.18;
 
 /// Lo que va pasando mientras hay algún dedo apoyado.
 #[derive(Default)]
@@ -147,8 +152,6 @@ pub struct Gesture {
     pub zoom_center: Option<(f32, f32)>,
     /// Gestos terminados en este frame (toques, deslizar, pellizcos).
     pub events: Vec<TouchEvent>,
-    /// Arrastre con 3 dedos, en píxeles (para mover la selección).
-    pub drag3: egui::Vec2,
 }
 
 pub struct TouchPad {
@@ -157,7 +160,7 @@ pub struct TouchPad {
     prev: BTreeMap<u8, Contact>,
     session: Session,
     tracks: BTreeMap<u8, Track>,
-    tap_count: usize,
+    tap_slots: std::collections::BTreeSet<u8>,
     tap_broken: bool,
     /// Hay alguna acción configurada para deslizar/pellizcar/arrastrar con 3-4 dedos.
     pub multi_enabled: bool,
@@ -194,7 +197,7 @@ impl TouchPad {
         let status = Arc::new(AtomicU8::new(STATUS_SEARCHING));
         let st = status.clone();
         thread::spawn(move || reader_loop(tx, st, ctx));
-        Self { rx, status, prev: BTreeMap::new(), session: Session::default(), tracks: BTreeMap::new(), tap_count: 0, tap_broken: false, multi_enabled: false, palms: Default::default(),
+        Self { rx, status, prev: BTreeMap::new(), session: Session::default(), tracks: BTreeMap::new(), tap_slots: Default::default(), tap_broken: false, multi_enabled: false, palms: Default::default(),
             big_streak: BTreeMap::new(), palm: PalmFilter::default(), palm_count: 0, last_active: Vec::new(), debug: Vec::new(), unknown: Default::default(), packets: 0, buttons: 0, mode: "—", swipe_step: 0.12, last_raw: Vec::new(), fingers: 0, sensitivity: 2400.0 }
     }
 
@@ -227,7 +230,7 @@ impl TouchPad {
             let now = self.reject_palms(all.clone());
             self.fingers = now.len();
             self.last_active = now.keys().copied().collect();
-            self.step(&now, frame.t, ignore, &mut g);
+            self.step(&now, &all, frame.t, ignore, &mut g);
             self.mode = match self.session.multi {
                 _ if now.is_empty() => "—",
                 Some(true) => "gesto de 3-4 dedos",
@@ -254,25 +257,31 @@ impl TouchPad {
         g
     }
 
-    fn step(&mut self, now: &BTreeMap<u8, Contact>, t: Instant, ignore: bool, g: &mut Gesture) {
+    fn step(&mut self, now: &BTreeMap<u8, Contact>, all: &BTreeMap<u8, Contact>, t: Instant, ignore: bool, g: &mut Gesture) {
         let age = |tr: &Track| t.duration_since(tr.t0).as_secs_f32();
         // Dedos levantados: ¿formaban parte de un toque?
         let lifted: Vec<u8> = self.tracks.keys().filter(|k| !now.contains_key(k)).copied().collect();
         for k in lifted {
             let tr = self.tracks.remove(&k).unwrap();
-            if age(&tr) < TAP_MAX_SECS {
+            if self.palms.contains(&k) {
+                // No se ha levantado: ha pasado a ser palma.
+                self.tap_broken = true;
+            } else if age(&tr) < TAP_MAX_SECS && !tr.near_palm {
                 if tr.moved {
                     self.tap_broken = true;
                 } else {
-                    self.tap_count += 1;
+                    // Por dedo distinto: si la tableta pierde y recupera el
+                    // mismo dedo un instante, no cuenta dos veces.
+                    self.tap_slots.insert(k);
                 }
             }
         }
+        let palms: Vec<Contact> = self.palms.iter().filter_map(|k| all.get(k)).copied().collect();
         // Dedos nuevos y recorrido de los que siguen.
         for (k, c) in now {
             match self.tracks.get_mut(k) {
                 None => {
-                    self.tracks.insert(*k, Track { t0: t, start: *c, path: 0.0, moved: false });
+                    self.tracks.insert(*k, Track { t0: t, start: *c, path: 0.0, moved: false, near_palm: false });
                 }
                 Some(tr) => {
                     if let Some(p) = self.prev.get(k) {
@@ -284,17 +293,24 @@ impl TouchPad {
                 }
             }
         }
+        for (k, c) in now {
+            if palms.iter().any(|p| dist(*p, *c) < NEAR_PALM) {
+                if let Some(tr) = self.tracks.get_mut(k) {
+                    tr.near_palm = true;
+                }
+            }
+        }
         if ignore {
-            self.tap_count = 0;
+            self.tap_slots.clear();
             self.tap_broken = true;
         }
         // Toque: cuando ya no queda ningún dedo "joven" sin mover.
         let pending = self.tracks.values().any(|tr| age(tr) < TAP_MAX_SECS && !tr.moved);
         if !pending {
-            if self.tap_count >= 2 && !self.tap_broken {
-                g.events.push(TouchEvent::Tap(self.tap_count));
+            if self.tap_slots.len() >= 2 && !self.tap_broken {
+                g.events.push(TouchEvent::Tap(self.tap_slots.len()));
             }
-            self.tap_count = 0;
+            self.tap_slots.clear();
             self.tap_broken = false;
         }
         if now.is_empty() {
@@ -317,21 +333,17 @@ impl TouchPad {
             .filter(|(_, p)| maxp < 0.02 || *p >= ACTIVE_RATIO * maxp)
             .map(|(k, _)| *k)
             .collect();
-        self.last_active = if active.len() > 2 && self.session.multi != Some(true) && !(self.session.multi.is_none() && self.multi_enabled) {
-            active[..2].to_vec()
-        } else {
-            active.clone()
-        };
+        self.last_active = active.clone();
         if self.session.multi.is_none() && maxp > 0.04 {
-            self.session.multi = Some(self.multi_enabled && active.len() >= 3);
+            self.session.multi = Some(self.multi_enabled && active.len() >= 4);
         }
 
         if self.session.multi == Some(true) {
             self.multi_gesture(now, &active, g);
             return;
         }
-        if self.session.multi.is_none() && self.multi_enabled && active.len() >= 3 {
-            return; // aún no se sabe si es un gesto de 3 dedos: no mover todavía
+        if self.session.multi.is_none() && self.multi_enabled && active.len() >= 4 {
+            return; // aún no se sabe si es un gesto de 4 dedos: no mover todavía
         }
         let delta = |k: u8| {
             let (a, b) = (self.prev[&k], now[&k]);
@@ -340,32 +352,33 @@ impl TouchPad {
         if active.len() == 1 || common.len() == 1 {
             g.pan += delta(common[0].0) * self.sensitivity;
         } else {
-            let (ka, kb) = (active[0], active[1]);
-            let (a0, b0) = (self.prev[&ka], self.prev[&kb]);
-            let (a1, b1) = (now[&ka], now[&kb]);
-            g.pan += (delta(ka) + delta(kb)) / 2.0 * self.sensitivity;
-            let (d0, d1) = (dist(a0, b0), dist(a1, b1));
-            if d0 > 0.02 && d1 > 0.02 {
-                let ratio = d1 / d0;
+            // 2, 3 o más dedos activos: el centro mueve el lienzo y la
+            // separación media respecto al centro hace el zoom.
+            let n = active.len() as f32;
+            let pt = |c: &Contact| egui::vec2(c.x, c.y / TOUCH_ASPECT);
+            let c0 = active.iter().fold(egui::Vec2::ZERO, |a, k| a + pt(&self.prev[k])) / n;
+            let c1 = active.iter().fold(egui::Vec2::ZERO, |a, k| a + pt(&now[k])) / n;
+            g.pan += (c1 - c0) * self.sensitivity;
+            let s0 = active.iter().map(|k| (pt(&self.prev[k]) - c0).length()).sum::<f32>() / n;
+            let s1 = active.iter().map(|k| (pt(&now[k]) - c1).length()).sum::<f32>() / n;
+            if s0 > 0.01 && s1 > 0.01 {
+                let ratio = s1 / s0;
                 // Ignorar microvariaciones para que desplazar no haga zoom.
                 if (ratio - 1.0).abs() > 0.004 {
                     g.zoom *= ratio;
-                    g.zoom_center = Some(((a1.x + b1.x) / 2.0, (a1.y + b1.y) / 2.0));
+                    g.zoom_center = Some((c1.x, c1.y * TOUCH_ASPECT));
                 }
             }
         }
     }
 
-    /// Deslizar / pellizcar / arrastrar con 3 o más dedos activos.
+    /// Deslizar / pellizcar con 4 o más dedos activos.
     fn multi_gesture(&mut self, now: &BTreeMap<u8, Contact>, active: &[u8], g: &mut Gesture) {
         let n = active.len() as f32;
         let p = |c: &Contact| egui::vec2(c.x, c.y / TOUCH_ASPECT);
         let c0 = active.iter().fold(egui::Vec2::ZERO, |a, k| a + p(&self.prev[k])) / n;
         let c1 = active.iter().fold(egui::Vec2::ZERO, |a, k| a + p(&now[k])) / n;
         let d = c1 - c0;
-        if active.len() == 3 {
-            g.drag3 += d * self.sensitivity;
-        }
         let fingers = active.len().min(4);
         let s = &mut self.session;
         if fingers >= 4 {
@@ -565,7 +578,7 @@ mod tests {
             prev: BTreeMap::new(),
             session: Session::default(),
             tracks: BTreeMap::new(),
-            tap_count: 0,
+            tap_slots: Default::default(),
             tap_broken: false,
             multi_enabled: true,
             palms: Default::default(),
@@ -616,16 +629,30 @@ mod tests {
     }
 
     #[test]
-    fn three_finger_swipe_repeats_and_does_not_pan() {
+    fn four_finger_swipe_repeats_and_does_not_pan() {
         let (mut p, tx) = pad();
         let t = Instant::now();
         for i in 0..=30 {
-            let x = 0.8 - i as f32 * 0.01; // hacia la izquierda, 0,30 en total
-            tx.send(frame(&[(x, 0.4), (x + 0.05, 0.5), (x + 0.1, 0.4)], t + Duration::from_millis(i * 8))).unwrap();
+            let x = 0.7 - i as f32 * 0.01; // hacia la izquierda, 0,30 en total
+            tx.send(frame(&[(x, 0.4), (x + 0.05, 0.5), (x + 0.1, 0.4), (x + 0.15, 0.45)], t + Duration::from_millis(i * 8))).unwrap();
         }
         let g = p.poll(false);
         assert_eq!(g.pan, egui::Vec2::ZERO);
-        assert_eq!(g.events, vec![TouchEvent::Swipe(3, Dir::Left), TouchEvent::Swipe(3, Dir::Left)]);
+        assert_eq!(g.events, vec![TouchEvent::Swipe(4, Dir::Left), TouchEvent::Swipe(4, Dir::Left)]);
+    }
+
+    #[test]
+    fn three_fingers_zoom_and_pan() {
+        let (mut p, tx) = pad();
+        let t = Instant::now();
+        for i in 0..=15 {
+            let r = 0.06 + i as f32 * 0.01; // tres dedos separándose
+            let pts = [(0.5 - r, 0.5), (0.5 + r, 0.5), (0.5, 0.5 - r)];
+            tx.send(frame(&pts, t + Duration::from_millis(i * 8))).unwrap();
+        }
+        let g = p.poll(false);
+        assert!(g.events.is_empty());
+        assert!(g.zoom > 2.0, "zoom = {}", g.zoom);
     }
 
     #[test]
@@ -757,7 +784,7 @@ mod replay {
             prev: BTreeMap::new(),
             session: Session::default(),
             tracks: BTreeMap::new(),
-            tap_count: 0,
+            tap_slots: Default::default(),
             tap_broken: false,
             multi_enabled: false,
             palms: Default::default(),

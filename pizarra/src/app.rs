@@ -5,7 +5,7 @@ use crate::ink::{self, InkBuilder, InkSettings, Transform};
 use crate::model::*;
 use crate::theme::{self, ACCENT, Glass, Icon};
 use crate::pen::{self, PenReader, PenSample};
-use crate::gestures::{Action, TouchEvent};
+use crate::gestures::Action;
 use crate::touch::{self, TouchPad};
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, Event, FontId, Key, PointerButton, Pos2, Rect, Sense,
@@ -127,8 +127,6 @@ pub struct Pizarra {
     pen_pan_last: Option<Pos2>,
     /// Última vez (segundos) que el lápiz estuvo cerca: rechazo de palma.
     pen_last_near: f64,
-    /// Elemento que se está moviendo con 3 dedos.
-    touch_drag_start: Option<usize>,
     /// Modo foco: paneles ocultos.
     focus: bool,
     /// Modo debug: mapa de la tableta, lápiz, dedos, palmas, eventos.
@@ -175,7 +173,6 @@ impl Pizarra {
             pen_pan_last: None,
             pen_last_near: f64::MIN,
             focus: false,
-            touch_drag_start: None,
             debug: false,
             last_buttons: 0,
             debug_log: Default::default(),
@@ -642,7 +639,7 @@ impl Pizarra {
                     ui.checkbox(&mut self.ink.show_perf, "Mostrar rendimiento");
 
                     section(ui, "Gestos del táctil");
-                    ui.label(egui::RichText::new("1 dedo mueve · 2 dedos mueven y hacen zoom").size(11.0).color(g.dim()));
+                    ui.label(egui::RichText::new("1 dedo mueve · 2 o 3 dedos mueven y hacen zoom").size(11.0).color(g.dim()));
                     let gm = &mut self.ink.gestures;
                     egui::Grid::new("gestures-grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                         for (name, act) in gm.rows() {
@@ -655,7 +652,6 @@ impl Pizarra {
                             ui.end_row();
                         }
                     });
-                    ui.checkbox(&mut gm.drag3_moves_selection, "Arrastrar con 3 dedos mueve lo seleccionado");
                     ui.add(egui::Slider::new(&mut gm.swipe_step, 0.05..=0.3).text("recorrido por paso"))
                         .on_hover_text("Cuánto hay que deslizar para que cuente un paso (y para repetirlo).");
                     ui.horizontal(|ui| {
@@ -937,28 +933,6 @@ impl Pizarra {
             });
     }
 
-    fn move_item(&mut self, i: usize, d: Vec2) {
-        match self.doc.items.get_mut(i) {
-            Some(Item::Stroke(s)) => {
-                s.points.iter_mut().for_each(|q| {
-                    q.x += d.x;
-                    q.y += d.y;
-                });
-                s.cache = Default::default();
-            }
-            Some(Item::Text(t)) => {
-                t.pos[0] += d.x;
-                t.pos[1] += d.y;
-            }
-            Some(Item::Image(im)) => {
-                im.pos[0] += d.x;
-                im.pos[1] += d.y;
-            }
-            None => {}
-        }
-        self.dirty = true;
-    }
-
     /// Ejecuta la acción asociada a un gesto y lo anuncia brevemente.
     fn run_action(&mut self, ctx: &egui::Context, a: Action, now: f64) {
         let step = |i: usize, n: usize, fwd: bool| if fwd { (i + 1) % n } else { (i + n - 1) % n };
@@ -1146,26 +1120,11 @@ impl Pizarra {
         self.touch.multi_enabled = self.ink.gestures.needs_multi();
         self.touch.palm = touch::PalmFilter { side: self.ink.palm_side, margin: self.ink.palm_margin, size: self.ink.palm_size };
         let g = self.touch.poll(pen_near);
-        if self.ink.gestures.drag3_moves_selection && g.drag3 != Vec2::ZERO {
-            if let Some(i) = self.selected {
-                if self.touch_drag_start.is_none() {
-                    self.checkpoint();
-                    self.touch_drag_start = Some(i);
-                }
-                self.move_item(i, g.drag3 / self.zoom);
-            }
-        }
-        if self.touch.fingers == 0 {
-            self.touch_drag_start = None;
-        }
         if self.debug && self.touch.buttons != self.last_buttons {
             self.dlog(now, format!("botones de la tableta: 0x{:02x} (antes 0x{:02x})", self.touch.buttons, self.last_buttons));
         }
         self.last_buttons = self.touch.buttons;
         for e in &g.events {
-            if self.ink.gestures.drag3_moves_selection && self.selected.is_some() && matches!(e, TouchEvent::Swipe(3, _)) {
-                continue; // con 3 dedos se está moviendo la selección
-            }
             let a = self.ink.gestures.action(*e);
             if self.debug {
                 self.dlog(now, format!("{e:?} → {}", a.label()));

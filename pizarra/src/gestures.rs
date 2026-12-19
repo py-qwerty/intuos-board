@@ -69,32 +69,26 @@ pub enum Dir {
 pub enum TouchEvent {
     /// Toque corto con N dedos, sin moverlos.
     Tap(usize),
-    /// Deslizar con 3 o 4 dedos. Se repite cada tramo recorrido, así que
+    /// Deslizar con 4 dedos. Se repite cada tramo recorrido, así que
     /// deslizar largo con "deshacer" va recorriendo el historial.
     Swipe(usize, Dir),
     /// Pellizco con 4 o más dedos: `true` = juntar, `false` = separar.
     Pinch(bool),
 }
 
-/// Qué hace cada gesto. Por defecto: 2 dedos = deshacer, 3 = rehacer.
+/// Qué hace cada gesto. Por defecto: toque de 2 dedos = deshacer, de 4 = rehacer.
+/// Con 1, 2 y 3 dedos se mueve el lienzo y se hace zoom.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GestureMap {
     pub tap2: Action,
-    pub tap3: Action,
     pub tap4: Action,
-    pub swipe3_left: Action,
-    pub swipe3_right: Action,
-    pub swipe3_up: Action,
-    pub swipe3_down: Action,
     pub swipe4_left: Action,
     pub swipe4_right: Action,
     pub swipe4_up: Action,
     pub swipe4_down: Action,
     pub pinch4_in: Action,
     pub pinch4_out: Action,
-    /// Con algo seleccionado, arrastrar con 3 dedos lo mueve.
-    pub drag3_moves_selection: bool,
     /// Distancia (fracción de la tableta) que cuenta como un paso de deslizar.
     pub swipe_step: f32,
 }
@@ -103,19 +97,13 @@ impl Default for GestureMap {
     fn default() -> Self {
         Self {
             tap2: Action::Undo,
-            tap3: Action::Redo,
-            tap4: Action::Nothing,
-            swipe3_left: Action::Nothing,
-            swipe3_right: Action::Nothing,
-            swipe3_up: Action::Nothing,
-            swipe3_down: Action::Nothing,
+            tap4: Action::Redo,
             swipe4_left: Action::Nothing,
             swipe4_right: Action::Nothing,
             swipe4_up: Action::Nothing,
             swipe4_down: Action::Nothing,
             pinch4_in: Action::Nothing,
             pinch4_out: Action::Nothing,
-            drag3_moves_selection: false,
             swipe_step: 0.12,
         }
     }
@@ -126,12 +114,7 @@ impl GestureMap {
         use Dir::*;
         match e {
             TouchEvent::Tap(2) => self.tap2,
-            TouchEvent::Tap(3) => self.tap3,
             TouchEvent::Tap(n) if n >= 4 => self.tap4,
-            TouchEvent::Swipe(3, Left) => self.swipe3_left,
-            TouchEvent::Swipe(3, Right) => self.swipe3_right,
-            TouchEvent::Swipe(3, Up) => self.swipe3_up,
-            TouchEvent::Swipe(3, Down) => self.swipe3_down,
             TouchEvent::Swipe(_, Left) => self.swipe4_left,
             TouchEvent::Swipe(_, Right) => self.swipe4_right,
             TouchEvent::Swipe(_, Up) => self.swipe4_up,
@@ -145,12 +128,7 @@ impl GestureMap {
     /// ¿Hay algo configurado que necesite reconocer movimiento de 3-4 dedos?
     pub fn needs_multi(&self) -> bool {
         let n = Action::Nothing;
-        self.drag3_moves_selection
-            || [
-                self.swipe3_left,
-                self.swipe3_right,
-                self.swipe3_up,
-                self.swipe3_down,
+        [
                 self.swipe4_left,
                 self.swipe4_right,
                 self.swipe4_up,
@@ -163,15 +141,10 @@ impl GestureMap {
     }
 
     /// Todas las filas configurables: (nombre, acción).
-    pub fn rows(&mut self) -> [(&'static str, &mut Action); 13] {
+    pub fn rows(&mut self) -> [(&'static str, &mut Action); 8] {
         [
             ("Toque con 2 dedos", &mut self.tap2),
-            ("Toque con 3 dedos", &mut self.tap3),
             ("Toque con 4 dedos", &mut self.tap4),
-            ("3 dedos ←", &mut self.swipe3_left),
-            ("3 dedos →", &mut self.swipe3_right),
-            ("3 dedos ↑", &mut self.swipe3_up),
-            ("3 dedos ↓", &mut self.swipe3_down),
             ("4 dedos ←", &mut self.swipe4_left),
             ("4 dedos →", &mut self.swipe4_right),
             ("4 dedos ↑", &mut self.swipe4_up),
@@ -184,18 +157,12 @@ impl GestureMap {
     /// Ajustes rápidos que aplican las combinaciones propuestas.
     pub fn preset_all(&mut self) {
         *self = Self {
-            tap4: Action::ToggleFocus,
-            swipe3_left: Action::Undo,
-            swipe3_right: Action::Redo,
-            swipe3_up: Action::PrevTool,
-            swipe3_down: Action::NextTool,
-            swipe4_left: Action::PrevColor,
-            swipe4_right: Action::NextColor,
-            swipe4_up: Action::PrevPaper,
-            swipe4_down: Action::NextPaper,
+            swipe4_left: Action::Undo,
+            swipe4_right: Action::Redo,
+            swipe4_up: Action::PrevTool,
+            swipe4_down: Action::NextTool,
             pinch4_in: Action::FitAll,
             pinch4_out: Action::Zoom100,
-            drag3_moves_selection: true,
             ..Self::default()
         };
     }

@@ -51,8 +51,10 @@ mensajes desde el byte 2:
 ## Gestos de la app
 
 - 1 dedo: mover el lienzo.
-- 2 dedos: mover y pellizcar para el zoom.
-- Toques, deslizamientos y pellizcos de 2 a 4 dedos, cada uno con una acción configurable en ☰ → Ajustes del trazo → Gestos del táctil. Por defecto: toque de 2 dedos = deshacer, toque de 3 dedos = rehacer. Con 3 o más dedos el lienzo no se mueve.
+- 2 o 3 dedos: mover y pellizcar para el zoom (centro y separación media de los dedos activos).
+- Toques de 2 y 4 dedos y deslizar/pellizcar con 4 dedos, cada uno con una acción configurable en ☰ → Ajustes del trazo → Gestos del táctil. Por defecto: toque de 2 dedos = deshacer, toque de 4 dedos = rehacer.
+- Un toque cuenta dedos distintos (la tableta a veces pierde y recupera un dedo 30 ms), no cuenta un contacto que pasa a ser palma, ni los que están a menos de ~2,5 cm de una palma.
+- `id 0x80` en la interfaz táctil: botones de la tableta (`02 01 80 00` en reposo); pendiente de ver qué bit es cada botón.
 - Mano apoyada (medido en captura real con zooms y la mano derecha apoyada):
   - Un dedo mide 4×4 o 5×5 (bytes de ancho/alto); la palma, 7×9, 7×10, 5×8, 9×7…
   - El canto de la mano y la muñeca entran pegados al borde inferior/derecho (x o y ≈ 4095) y pequeños (2×2, 3×3).
