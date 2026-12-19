@@ -1,7 +1,7 @@
 //! Interfaz y lógica de la pizarra.
 
 use crate::background::{self, Background, Paper, Pattern};
-use crate::ink::{self, InkBuilder, InkSettings, Transform};
+use crate::ink::{self, InkBuilder, InkSettings, Tip, Transform};
 use crate::model::*;
 use crate::theme::{self, ACCENT, Glass, Icon};
 use crate::model::Layout;
@@ -78,6 +78,7 @@ enum Popup {
     Menu,
     Ink,
     Projects,
+    Tip,
 }
 
 /// Formulario abierto en el gestor de proyectos.
@@ -551,6 +552,23 @@ impl Pizarra {
                                 if text_mode { self.text_size = ts } else { self.width = w }
                             }
                         }
+                        if !text_mode {
+                            g.separator(ui);
+                            // Tipo de punta: un trazo de muestra con la punta elegida.
+                            let open = self.popup == Popup::Tip;
+                            let (r, resp) = ui.allocate_exact_size(vec2(46.0, 34.0), Sense::click());
+                            if open || resp.hovered() {
+                                ui.painter().rect_filled(r.shrink2(vec2(0.0, 4.0)), 8.0, ACCENT.linear_multiply(0.18));
+                            }
+                            let p = ui.painter().with_clip_rect(r);
+                            let mut s = self.ink.clone();
+                            s.prediction = false;
+                            preview_tip(&p, r.shrink2(vec2(6.0, 9.0)), &s, g.fg(), 2.6);
+                            let label = format!("Punta: {}", self.ink.tip.label());
+                            if resp.on_hover_text(label).clicked() {
+                                self.popup = if open { Popup::None } else { Popup::Tip };
+                            }
+                        }
                     });
                 });
             });
@@ -594,6 +612,7 @@ impl Pizarra {
             Popup::Menu => self.menu_popup(ctx, popup_pos, now, center, view_w),
             Popup::Ink => self.ink_popup(ctx, popup_pos),
             Popup::Projects => self.projects_popup(ctx, now),
+            Popup::Tip => self.tip_popup(ctx),
             Popup::None => {}
         }
 
@@ -663,6 +682,50 @@ impl Pizarra {
     }
 
     /// Panel "Trazo": vista previa en vivo + todos los ajustes del motor de tinta.
+    /// Elegir el tipo de punta: cada opción con un trazo de muestra.
+    fn tip_popup(&mut self, ctx: &egui::Context) {
+        let g = self.glass();
+        let color = self.color;
+        egui::Area::new(egui::Id::unique("tip-popup"))
+            .anchor(Align2::CENTER_TOP, vec2(0.0, 62.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                g.frame().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                    ui.label(egui::RichText::new("Tipo de punta").size(13.0).strong().color(g.fg()));
+                    ui.add_space(4.0);
+                    for tip in Tip::ALL {
+                        let (r, resp) = ui.allocate_exact_size(vec2(380.0, 52.0), Sense::click());
+                        let sel = self.ink.tip == tip;
+                        let p = ui.painter();
+                        if sel {
+                            p.rect_filled(r, 10.0, ACCENT.linear_multiply(0.18));
+                        } else if resp.hovered() {
+                            p.rect_filled(r, 10.0, g.dim().linear_multiply(0.12));
+                        }
+                        let art = Rect::from_min_size(r.min + vec2(10.0, 8.0), vec2(120.0, 36.0));
+                        p.rect_filled(art, 8.0, self.doc.background.paper.color());
+                        let mut s = self.ink.clone();
+                        s.tip = tip;
+                        s.prediction = false;
+                        preview_tip(&p.with_clip_rect(art), art.shrink2(vec2(10.0, 8.0)), &s, color, self.width.max(3.0));
+                        p.text(pos2(art.max.x + 12.0, r.min.y + 10.0), Align2::LEFT_TOP, tip.label(), FontId::proportional(13.5), g.fg());
+                        p.text(
+                            pos2(art.max.x + 12.0, r.min.y + 29.0),
+                            Align2::LEFT_TOP,
+                            short_help(tip),
+                            FontId::proportional(11.0),
+                            g.dim(),
+                        );
+                        if resp.on_hover_text(tip.help()).clicked() {
+                            self.ink.tip = tip;
+                            self.ink.save();
+                            self.popup = Popup::None;
+                        }
+                    }
+                });
+            });
+    }
+
     fn ink_popup(&mut self, ctx: &egui::Context, top_right: Pos2) {
         let g = self.glass();
         let before = self.ink.clone();
@@ -704,6 +767,13 @@ impl Pizarra {
                         ui.label(egui::RichText::new(t).size(12.0).color(g.dim()));
                     };
                     ui.spacing_mut().slider_width = 170.0;
+
+                    section(ui, "Tipo de punta");
+                    ui.horizontal_wrapped(|ui| {
+                        for tip in Tip::ALL {
+                            ui.selectable_value(&mut self.ink.tip, tip, tip.label()).on_hover_text(tip.help());
+                        }
+                    });
 
                     section(ui, "Suavizado (filtro 1€)");
                     ui.add(egui::Slider::new(&mut self.ink.smoothing, 0.0..=1.0).text("suavizado"))
@@ -747,7 +817,7 @@ impl Pizarra {
                         .on_hover_text("Un dedo mide unos 8-10; la palma 12 o más. Bájalo si la palma aún cuenta como dedo.");
 
                     section(ui, "Latencia y calidad");
-                    ui.add(egui::Slider::new(&mut self.ink.end_taper, 0.0..=1.0).text("afinado al final"))
+                    ui.add_enabled(matches!(self.ink.tip, Tip::Pen | Tip::Brush), egui::Slider::new(&mut self.ink.end_taper, 0.0..=1.0).text("afinado al final"))
                         .on_hover_text("Cuánto se estrecha el final del trazo al levantar el lápiz (como el «Taper» de Procreate). 0 = sin afinar.");
                     ui.checkbox(&mut self.ink.finish_to_pen, "Terminar el trazo justo donde levanto el lápiz")
                         .on_hover_text("El suavizado va un poco por detrás de la punta. Con esto se completa el final al levantar. Si aun así se corta, baja el «suavizado».");
@@ -2640,6 +2710,36 @@ fn preview_stroke(p: &egui::Painter, rect: Rect, s: &InkSettings, color: Color32
         let g = ink::build_geometry(&st.points, s.curve_spacing, 1.0);
         let mut mesh = egui::epaint::Mesh::default();
         ink::emit(&g, &mut mesh, &Transform { origin: rect.min.to_vec2(), zoom: 1.0 }, color, true);
+        p.add(egui::Shape::mesh(mesh));
+    }
+}
+
+/// Explicación corta de cada punta (cabe en una línea del selector).
+fn short_help(tip: Tip) -> &'static str {
+    match tip {
+        Tip::Round => "Grosor fijo · acaba redonda, sin afilar",
+        Tip::RoundPressure => "Grosor con presión · acaba redonda",
+        Tip::Pen => "Grosor con presión · final afilado",
+        Tip::Brush => "Mucho contraste · final largo y fino",
+    }
+}
+
+/// Trazo de muestra (una ola) con los ajustes dados, para elegir la punta.
+/// Lleva presión: sube al apoyar, cae al levantar, como con el lápiz de verdad.
+fn preview_tip(p: &egui::Painter, rect: Rect, s: &InkSettings, color: Color32, width: f32) {
+    let mut b = InkBuilder::new(s, color, false, width, Vec2::ZERO, 1.0);
+    let n = 48;
+    for k in 0..=n {
+        let u = k as f32 / n as f32;
+        let x = rect.min.x + u * rect.width();
+        let y = rect.center().y - (u * std::f32::consts::TAU).sin() * rect.height() * 0.38;
+        let pr = (u * 6.0).min(1.0).min((1.0 - u) * 6.0) * 0.75 + 0.05 * (u * 9.0).sin();
+        b.pen_sample(x, y, Some(pr.clamp(0.0, 1.0)), k as f64 * 0.008);
+    }
+    if let Some(st) = b.finish() {
+        let g = ink::build_geometry(&st.points, s.curve_spacing, 1.0);
+        let mut mesh = egui::epaint::Mesh::default();
+        ink::emit(&g, &mut mesh, &Transform { origin: Vec2::ZERO, zoom: 1.0 }, color, true);
         p.add(egui::Shape::mesh(mesh));
     }
 }

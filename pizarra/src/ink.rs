@@ -24,6 +24,43 @@ use std::path::PathBuf;
 
 // ===================================================================== ajustes
 
+/// Tipo de punta: cómo cambia el grosor con la presión y cómo acaba el trazo.
+/// Los extremos son siempre redondos; lo que cambia es si se afilan.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Tip {
+    /// Grosor constante, extremos redondos, nunca se afila (como un rotulador).
+    Round,
+    /// El grosor sigue la presión, pero el principio y el final no se afilan:
+    /// acaban redondos con el grosor que llevabas.
+    RoundPressure,
+    /// Pluma: el grosor sigue la presión y el final se afila según
+    /// «afinado al final».
+    #[default]
+    Pen,
+    /// Pincel: mucha diferencia de grosor con la presión y final largo y fino.
+    Brush,
+}
+
+impl Tip {
+    pub const ALL: [Tip; 4] = [Tip::Round, Tip::RoundPressure, Tip::Pen, Tip::Brush];
+    pub fn label(self) -> &'static str {
+        match self {
+            Tip::Round => "Redonda",
+            Tip::RoundPressure => "Redonda con presión",
+            Tip::Pen => "Pluma",
+            Tip::Brush => "Pincel",
+        }
+    }
+    pub fn help(self) -> &'static str {
+        match self {
+            Tip::Round => "Grosor siempre igual y extremos redondos, sin afilar (como un rotulador).",
+            Tip::RoundPressure => "El grosor cambia con la presión, pero el trazo empieza y acaba redondo, sin afilar.",
+            Tip::Pen => "El grosor cambia con la presión y el final se afila (ajustable en «afinado al final»).",
+            Tip::Brush => "Mucha diferencia de grosor con la presión y final largo y fino.",
+        }
+    }
+}
+
 /// Ajustes del trazo, configurables desde el panel "Trazo".
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -52,6 +89,8 @@ pub struct InkSettings {
     /// Afinado del final del trazo (como el «Taper» de Procreate): 0 = sin
     /// afinar, 1 = punta larga (~90 px de pantalla).
     pub end_taper: f32,
+    /// Tipo de punta.
+    pub tip: Tip,
     /// Distancia entre muestras de la curva, en píxeles de pantalla.
     pub curve_spacing: f32,
     /// Sin sincronía vertical: menos latencia (se aplica al reiniciar).
@@ -101,6 +140,7 @@ impl Default for InkSettings {
             prediction_ms: 12.0,
             finish_to_pen: true,
             end_taper: 0.25,
+            tip: Tip::Pen,
             curve_spacing: 1.5,
             low_latency: false,
             show_perf: false,
@@ -132,6 +172,7 @@ impl InkSettings {
         self.prediction_ms = 14.0;
         self.finish_to_pen = true;
         self.end_taper = 0.45;
+        self.tip = Tip::Pen;
         self.pressure_gamma = 1.0;
         self.min_width = 0.3;
         self.max_width = 1.4;
@@ -229,6 +270,8 @@ pub struct InkBuilder {
     last: Option<(Pos2, f64)>,
     /// Última posición real (sin filtrar) de la punta.
     raw_last: Option<Pos2>,
+    /// Hora de cada punto del trazo (para la punta redonda con presión).
+    times: Vec<f64>,
     sim_pressure: f32,
     velocity: Vec2, // px/s, suavizada
     base_width: f32,
@@ -248,6 +291,7 @@ impl InkBuilder {
             anchor: None,
             last: None,
             raw_last: None,
+            times: Vec::new(),
             sim_pressure: 0.6,
             velocity: Vec2::ZERO,
             base_width: width / zoom,
@@ -314,14 +358,20 @@ impl InkBuilder {
             }
             None => 0.6,
         };
+        let curve = pr.powf(self.s.pressure_gamma.max(0.05));
         let factor = if self.stroke.highlighter {
             1.0
         } else {
-            lerp(self.s.min_width, self.s.max_width, pr.powf(self.s.pressure_gamma.max(0.05)))
+            match self.s.tip {
+                Tip::Round => 1.0,
+                Tip::Brush => lerp(0.12, 1.9, curve),
+                Tip::RoundPressure | Tip::Pen => lerp(self.s.min_width, self.s.max_width, curve),
+            }
         };
 
         let w = self.to_world(p);
         self.stroke.points.push(StrokePoint { x: w.x, y: w.y, w: self.base_width * factor });
+        self.times.push(t);
         self.stroke.cache = Default::default();
         self.last = Some((p, t));
     }
@@ -346,14 +396,48 @@ impl InkBuilder {
         if self.s.finish_to_pen {
             self.catch_up();
         }
-        self.taper_end();
+        if !self.stroke.highlighter {
+            match self.s.tip {
+                Tip::Round => {}
+                Tip::RoundPressure => self.blunt_ends(),
+                Tip::Pen => self.taper_end(self.s.end_taper),
+                Tip::Brush => self.taper_end(self.s.end_taper.max(0.7)),
+            }
+        }
         (!self.stroke.points.is_empty()).then_some(self.stroke)
+    }
+
+    /// Punta redonda con presión: al apoyar y al levantar, la presión sube o
+    /// baja en unos milisegundos y eso afila los extremos. Aquí se quita: en
+    /// los primeros y los últimos 70 ms el grosor no baja del que había justo
+    /// después (o justo antes).
+    fn blunt_ends(&mut self) {
+        const HOLD: f64 = 0.07;
+        let n = self.times.len().min(self.stroke.points.len());
+        if n < 3 {
+            return;
+        }
+        let (t0, t1) = (self.times[0], self.times[n - 1]);
+        let pts = &mut self.stroke.points;
+        if let Some(i0) = (0..n).find(|&i| self.times[i] - t0 >= HOLD) {
+            let w0 = pts[i0].w;
+            for p in pts[..i0].iter_mut() {
+                p.w = p.w.max(w0);
+            }
+        }
+        if let Some(i1) = (0..n).rev().find(|&i| t1 - self.times[i] >= HOLD) {
+            let w1 = pts[i1].w;
+            for p in pts[i1 + 1..].iter_mut() {
+                p.w = p.w.max(w1);
+            }
+        }
+        self.stroke.cache = Default::default();
     }
 
     /// Estrecha el final del trazo a lo largo de una distancia fija (medida en
     /// pantalla, así se ve igual con cualquier zoom), con una curva suave.
-    fn taper_end(&mut self) {
-        let amount = self.s.end_taper.clamp(0.0, 1.0);
+    fn taper_end(&mut self, amount: f32) {
+        let amount = amount.clamp(0.0, 1.0);
         if amount <= 0.0 || self.stroke.highlighter || self.stroke.points.len() < 3 {
             return;
         }
@@ -625,6 +709,27 @@ mod tests {
         };
         assert!(run(false) < 280.0, "sin completar, el final se queda corto");
         assert!((run(true) - 300.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn round_tips_do_not_sharpen() {
+        // Presión que cae a casi 0 al final (como al levantar el lápiz).
+        let run = |tip: Tip| {
+            let s = InkSettings { tip, ..Default::default() };
+            let mut b = InkBuilder::new(&s, Color32::BLACK, false, 4.0, Vec2::ZERO, 1.0);
+            for k in 0..=60 {
+                let pr = if k > 55 { 0.6 * (60 - k) as f32 / 5.0 } else { 0.6 };
+                b.pen_sample(k as f32 * 5.0, 50.0, Some(pr), k as f64 * 0.008);
+            }
+            b.finish().unwrap().points
+        };
+        let mid = |p: &[StrokePoint]| p[p.len() / 2].w;
+        for tip in [Tip::Round, Tip::RoundPressure] {
+            let p = run(tip);
+            assert!((p.last().unwrap().w - mid(&p)).abs() < 1e-3, "{tip:?} acaba con el mismo grosor");
+        }
+        let pen = run(Tip::Pen);
+        assert!(pen.last().unwrap().w < mid(&pen) * 0.5, "la pluma se afila");
     }
 
     #[test]
