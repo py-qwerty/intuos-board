@@ -684,9 +684,12 @@ pub fn emit(geom: &Geometry, mesh: &mut Mesh, xf: &Transform, color: Color32, ro
     // Remates redondos en los extremos.
     let (first, last) = (s[0], s[s.len() - 1]);
     let (i0, o0, c0) = profile(first.hw * xf.zoom, color);
-    fan(mesh, xf.apply(first.p), first.n, PI, i0, o0, c0);
+    // Remates redondos: medio círculo hacia FUERA del trazo (detrás del
+    // principio y delante del final). Desde -n girando 180° se pasa por
+    // detrás; desde +n, por delante.
+    fan(mesh, xf.apply(first.p), -first.n, PI, i0, o0, c0);
     let (i1, o1, c1) = profile(last.hw * xf.zoom, color);
-    fan(mesh, xf.apply(last.p), -last.n, PI, i1, o1, c1);
+    fan(mesh, xf.apply(last.p), last.n, PI, i1, o1, c1);
 }
 
 // ===================================================================== tests
@@ -804,6 +807,21 @@ mod tests {
         assert!((max_y - 5.5).abs() < 1e-3, "{max_y}");
         let opaque_max = m.vertices.iter().filter(|v| v.color.a() == 255).map(|v| v.pos.y.abs()).fold(0.0, f32::max);
         assert!((opaque_max - 4.5).abs() < 1e-3, "{opaque_max}");
+    }
+
+    #[test]
+    fn ends_are_round_and_stick_out() {
+        // Trazo horizontal de x=10 a x=110, semigrosor 5: los remates redondos
+        // tienen que sobresalir 5 px por cada lado.
+        let pts: Vec<StrokePoint> = (0..=20).map(|k| StrokePoint { x: 10.0 + k as f32 * 5.0, y: 50.0, w: 10.0 }).collect();
+        let g = build_geometry(&pts, 1.0, 1.0);
+        let mut m = Mesh::default();
+        emit(&g, &mut m, &Transform { origin: Vec2::ZERO, zoom: 1.0 }, Color32::BLACK, true);
+        let opaque = |v: &&eframe::egui::epaint::Vertex| v.color.a() == 255;
+        let max_x = m.vertices.iter().filter(opaque).map(|v| v.pos.x).fold(f32::MIN, f32::max);
+        let min_x = m.vertices.iter().filter(opaque).map(|v| v.pos.x).fold(f32::MAX, f32::min);
+        assert!(max_x > 110.0 + 4.0, "el final es redondo: {max_x}");
+        assert!(min_x < 10.0 - 4.0, "el principio es redondo: {min_x}");
     }
 
     #[test]
