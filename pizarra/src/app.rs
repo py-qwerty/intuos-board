@@ -124,6 +124,8 @@ pub struct Pizarra {
     pen_pos: Option<Pos2>,
     pen_down: bool,
     pen_pan_last: Option<Pos2>,
+    /// Última vez (segundos) que el lápiz estuvo cerca: rechazo de palma.
+    pen_last_near: f64,
     show_touch_debug: bool,
 
     textures: HashMap<u64, TextureHandle>,
@@ -163,6 +165,7 @@ impl Pizarra {
             pen_pos: None,
             pen_down: false,
             pen_pan_last: None,
+            pen_last_near: f64::MIN,
             show_touch_debug: false,
             textures: HashMap::new(),
             file: None,
@@ -853,7 +856,12 @@ impl Pizarra {
 
         // --- Táctil de la tableta: los mismos gestos
         self.touch.sensitivity = self.ink.touch_sensitivity;
-        let pen_near = self.ink.palm_rejection && self.pen.in_range();
+        // El lápiz manda: con el lápiz cerca, dibujando, o hasta 0,4 s después
+        // de alejarlo, los dedos (o la palma apoyada) no mueven el lienzo.
+        if self.pen.in_range() || self.builder.is_some() {
+            self.pen_last_near = now;
+        }
+        let pen_near = self.ink.palm_rejection && now - self.pen_last_near < 0.4;
         let g = self.touch.poll(pen_near);
         if g.pan != Vec2::ZERO {
             self.offset += g.pan;

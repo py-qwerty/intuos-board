@@ -40,7 +40,16 @@ mensajes desde el byte 2:
   [id][estado][x_hi][y_hi][x_lo<<4 | y_lo][ancho][alto][0]
 ```
 
-- `id 0x02..0x11` → dedo (slot = id − 2). ✅ verificado con un dedo: `02 90 a6 7d 20 05 05 00` → x=2658, y=2000 (12 bits).
-- Estado: `0x80` = tocando (se han visto `0x90` y `0x98`); sin `0x80` (`0x20`) = dedo levantado.
-- `id 0x81` → mensaje de estado/botones: `81 00` llega ~5 veces por segundo; `81 01` aparece a veces. Pendiente de confirmar qué botón es cada bit.
-- **Pendiente:** capturar dos o más dedos (aún no ha aparecido un segundo id).
+- `id 0x02..0x07` → dedo (slot = id − 2). ✅ Verificado **con 1 a 5 dedos** (hasta 6 contactos a la vez; con la mano abierta aparece uno extra en el borde, probablemente la palma).
+  Ejemplo real con 3 dedos: `02 03 | 02 90 af 19 02 04 04 00 | 03 90 6b 38 ed 05 04 00 | 04 90 5f e9 96 04 04 00`.
+- Coordenadas: x = `x_hi<<4 | xy_lo>>4`, y = `y_hi<<4 | xy_lo&0x0f`, **ambas de 0 a 4095**. Como la superficie mide 1,6:1, un paso en Y es más corto que en X; la app lo corrige en los gestos.
+- Estado: bit `0x80` = tocando (se ven `80`, `90`, `98` y `c0`); `0x20` = dedo levantado.
+- `ancho` y `alto`: tamaño del contacto (2 a 5 en las capturas).
+- `id 0x81` → **máscara de dedos apoyados** (bit n = slot n). Crece `01 → 03 → 07 → 0f → 1f → 3f` al añadir dedos; `81 00` (sin dedos) llega unas 5 veces por segundo en reposo. La app la usa para dar por levantados los dedos que desaparecen.
+- **Pendiente:** los 4 botones de la tableta (no aparecieron en esta captura).
+
+## Gestos de la app
+
+- 1 dedo: mover el lienzo.
+- 2 dedos: mover y pellizcar para el zoom.
+- Rechazo de palma: con el lápiz cerca o dibujando, y hasta 0,4 s después, el táctil se ignora.

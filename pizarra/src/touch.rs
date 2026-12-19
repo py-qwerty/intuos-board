@@ -3,11 +3,11 @@
 //! Un hilo abre la interfaz táctil (interfaz USB 1) con hidapi, descodifica los
 //! dedos y los manda a la interfaz. Si la tableta se desconecta, reintenta.
 //!
-//! Formato (de linuxwacom; verificado con un dedo en capturas propias):
+//! Formato verificado con capturas propias de 1 a 5 dedos (ver docs/protocolo.md):
 //!   byte 0 = report id 0x02, byte 1 & 0x07 = nº de mensajes de 8 bytes
 //!   cada mensaje: [id][estado][x_hi][y_hi][x_lo<<4 | y_lo][…]
 //!     id 2..=17 → dedo (slot = id-2), estado & 0x80 → tocando
-//!     id 0x81   → mensaje de estado/botones (aún en estudio)
+//!     id 0x81   → máscara de dedos apoyados (bit n = slot n); 0 = ninguno
 
 use eframe::egui;
 use std::collections::BTreeMap;
@@ -20,8 +20,11 @@ use std::time::Duration;
 const WACOM_VID: u16 = 0x056A;
 const INTUOS_PT_S_PID: u16 = 0x0302;
 const TOUCH_INTERFACE: i32 = 1;
-/// Rango de las coordenadas táctiles (12 bits).
+/// Rango de las coordenadas táctiles (12 bits en ambos ejes).
 const TOUCH_MAX: f32 = 4096.0;
+/// X e Y usan el mismo rango, pero la superficie es 1,6 veces más ancha que
+/// alta: un paso en Y es físicamente más corto. Se corrige en los gestos.
+const TOUCH_ASPECT: f32 = 15200.0 / 9500.0;
 
 pub const STATUS_SEARCHING: u8 = 0;
 pub const STATUS_CONNECTED: u8 = 1;
@@ -91,15 +94,15 @@ impl TouchPad {
             let common: Vec<u8> = now.keys().filter(|k| self.prev.contains_key(k)).copied().take(2).collect();
             if now.len() == 1 && common.len() == 1 {
                 let (a0, a1) = (self.prev[&common[0]], now[&common[0]]);
-                g.pan += egui::vec2(a1.x - a0.x, a1.y - a0.y) * self.sensitivity;
+                g.pan += egui::vec2(a1.x - a0.x, (a1.y - a0.y) / TOUCH_ASPECT) * self.sensitivity;
             } else if now.len() >= 2 && common.len() == 2 {
                 let (a0, b0) = (self.prev[&common[0]], self.prev[&common[1]]);
                 let (a1, b1) = (now[&common[0]], now[&common[1]]);
                 let c0 = ((a0.x + b0.x) / 2.0, (a0.y + b0.y) / 2.0);
                 let c1 = ((a1.x + b1.x) / 2.0, (a1.y + b1.y) / 2.0);
-                g.pan += egui::vec2(c1.0 - c0.0, c1.1 - c0.1) * self.sensitivity;
-                let d0 = ((a0.x - b0.x).powi(2) + (a0.y - b0.y).powi(2)).sqrt();
-                let d1 = ((a1.x - b1.x).powi(2) + (a1.y - b1.y).powi(2)).sqrt();
+                g.pan += egui::vec2(c1.0 - c0.0, (c1.1 - c0.1) / TOUCH_ASPECT) * self.sensitivity;
+                let dist = |a: Contact, b: Contact| ((a.x - b.x).powi(2) + ((a.y - b.y) / TOUCH_ASPECT).powi(2)).sqrt();
+                let (d0, d1) = (dist(a0, b0), dist(a1, b1));
                 if d0 > 0.02 && d1 > 0.02 {
                     let ratio = d1 / d0;
                     // Ignorar microvariaciones para que desplazar no haga zoom.
@@ -170,8 +173,15 @@ fn parse(data: &[u8], contacts: &mut BTreeMap<u8, Contact>) {
             break;
         }
         let id = data[o];
+        if id == 0x81 {
+            // Máscara de dedos apoyados: quita los que ya no están (más fiable
+            // que esperar al mensaje de "levantado").
+            let mask = u32::from_le_bytes([data[o + 1], data[o + 2], data[o + 3], 0]);
+            contacts.retain(|slot, _| mask & (1 << *slot) != 0);
+            continue;
+        }
         if !(2..=17).contains(&id) {
-            continue; // 128 = botones; de momento no se usan
+            continue;
         }
         let slot = id - 2;
         if data[o + 1] & 0x80 != 0 {
@@ -187,6 +197,29 @@ fn parse(data: &[u8], contacts: &mut BTreeMap<u8, Contact>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        let mut v: Vec<u8> = s.split_whitespace().map(|b| u8::from_str_radix(b, 16).unwrap()).collect();
+        v.resize(64, 0);
+        v
+    }
+
+    #[test]
+    fn real_capture_three_fingers_and_mask() {
+        let mut c = BTreeMap::new();
+        // Paquete real con 3 dedos (ids 2, 3, 4).
+        parse(&hex("02 03 02 90 af 19 02 04 04 00 03 90 6b 38 ed 05 04 00 04 90 5f e9 96 04 04 00"), &mut c);
+        assert_eq!(c.len(), 3);
+        assert!((c[&0].x * TOUCH_MAX - 0xaf0 as f32).abs() < 0.5 && (c[&0].y * TOUCH_MAX - 0x192 as f32).abs() < 0.5);
+        // Dedo 4 (slot 2) levantado: estado 0x20.
+        parse(&hex("02 01 04 20 5f e9 96 04 04 00"), &mut c);
+        assert_eq!(c.len(), 2);
+        // Máscara 0x81 = 0b01: solo queda el slot 0.
+        parse(&hex("02 01 81 01 00 00 00 00 00 00"), &mut c);
+        assert_eq!(c.keys().copied().collect::<Vec<_>>(), vec![0]);
+        parse(&hex("02 01 81 00 00 00 00 00 00 00"), &mut c);
+        assert!(c.is_empty());
+    }
 
     #[test]
     fn two_fingers_then_lift_one() {
