@@ -10,6 +10,12 @@ Notas verificadas con capturas reales (19/12/2026).
 | 1 | `0xFF00` | Táctil y botones de la tableta |
 | 2 | `0x0001` | Ratón genérico (modo por defecto, el que usa macOS) |
 
+**En Windows** cada interfaz se divide además en colecciones HID
+(`…&MI_00&Col01`, `…&Col02`…), cada una con su página de uso, y las de ratón y
+teclado no se pueden leer. La app elige la colección por interfaz **y** por uso
+(`pizarra/src/tablet.rs`). Los usos de esta tabla se midieron en macOS; en
+Windows están pendientes de confirmar con la tableta (ver [windows.md](windows.md)).
+
 ## Cambio de modo
 
 - Feature report 2 de la interfaz 0: `[0x02, modo]`.

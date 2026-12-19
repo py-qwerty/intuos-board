@@ -1,0 +1,75 @@
+# Compila y prueba Pizarra en Windows y en macOS en cada push.
+#
+# Por qué existe: la app se desarrolla en un Mac sin compilador para Windows,
+# así que esta es la forma de saber que el código de Windows (todo lo que va
+# detrás de `#[cfg(windows)]`) al menos compila y pasa sus pruebas.
+# El ejecutable queda como "artifact" descargable en la página de la ejecución
+# (pestaña Actions de GitHub → la ejecución → Artifacts → pizarra-windows).
+name: Pizarra (Windows y macOS)
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Un push nuevo a la misma rama cancela la ejecución anterior.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows (compilar, probar y empaquetar)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      # Guarda lo ya compilado entre ejecuciones (la primera tarda bastante más).
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-cargo-
+      - name: Compilar (release)
+        id: build
+        run: cargo build --release -p pizarra
+      - name: Pruebas
+        run: cargo test -p pizarra
+      # Si compiló, el .exe se sube aunque falle alguna prueba: así se puede
+      # probar en un PC de verdad mientras se arregla.
+      - name: Empaquetar pizarra.exe + LEEME.txt
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: pwsh
+        run: ./scripts/bundle-pizarra.ps1 -SinCompilar
+      # upload-artifact ya lo entrega como .zip (pizarra.exe + LEEME.txt dentro).
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          name: pizarra-windows
+          path: dist/Pizarra-windows/
+          if-no-files-found: error
+
+  macos:
+    name: macOS (pruebas)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: macos-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: macos-cargo-
+      - name: Pruebas
+        run: cargo test -p pizarra

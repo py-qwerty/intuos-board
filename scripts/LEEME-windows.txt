@@ -1,0 +1,25 @@
+PIZARRA para Windows 10 / 11 (64 bits)
+======================================
+
+Pizarra es una pizarra para dibujar con la tableta Wacom Intuos PT S
+(CTH-480), escribir, pegar imágenes y anotar PDF.
+
+CÓMO SE USA
+  1. Copia pizarra.exe donde quieras (no necesita instalación).
+  2. Doble clic. La primera vez Windows puede avisar con "Windows protegió
+     su PC" porque el programa no está firmado: Más información → Ejecutar
+     de todas formas.
+  3. Tus proyectos se guardan en Documentos\Pizarra.
+
+LA TABLETA
+  - Cierra o desinstala el driver oficial de Wacom: si está en marcha se
+    queda con la tableta y Pizarra no puede abrirla.
+  - Enchufa la tableta. Abajo a la izquierda debe poner "Lápiz listo".
+  - Si pone otra cosa, pulsa la tecla D: el panel de debug enseña qué
+    dispositivos ha encontrado y qué ha fallado con cada uno.
+  - Sin tableta también funciona, con ratón y teclado.
+
+AVISO
+  La versión de Windows es nueva y está poco probada con la tableta real.
+  Más detalles y problemas conocidos: docs/windows.md en
+  https://github.com/py-qwerty/intuos-driver-rs

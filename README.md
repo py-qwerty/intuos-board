@@ -24,6 +24,14 @@ cargo test          # pruebas del descodificador
 
 macOS puede pedir permiso de **Monitorización de entrada** para tu terminal en *Ajustes → Privacidad y seguridad*.
 
+## Pizarra en Windows
+
+La app de pizarra (`pizarra/`) también se compila para Windows 10/11:
+`cargo build --release -p pizarra` (o `scripts\bundle-pizarra.ps1`). Cada push
+se compila y se prueba en Windows y macOS con GitHub Actions, que deja
+`pizarra.exe` como *artifact*. El soporte de la tableta en Windows está **sin
+probar con el hardware real**: ver [`docs/windows.md`](docs/windows.md).
+
 ## Cómo funciona
 
 | Interfaz | Usage page | Contenido |
