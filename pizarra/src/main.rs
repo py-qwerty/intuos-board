@@ -7,7 +7,9 @@ mod background;
 mod ink;
 mod gestures;
 mod model;
+mod pdf;
 mod pen;
+mod projects;
 mod theme;
 mod touch;
 

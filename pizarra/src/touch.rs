@@ -680,7 +680,7 @@ mod tests {
         p.multi_enabled = true;
         let t = Instant::now();
         let mut ms = 0u64;
-        let mut send = |pts: &[(u8, f32, f32)], ms: u64| {
+        let send = |pts: &[(u8, f32, f32)], ms: u64| {
             let contacts = pts.iter().map(|&(k, x, y)| (k, Contact { x, y, w: 4, h: 4 })).collect();
             tx.send(TouchFrame { contacts, raw: Vec::new(), t: t + Duration::from_millis(ms) }).unwrap();
         };

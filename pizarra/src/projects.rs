@@ -1,0 +1,253 @@
+//! Proyectos y carpetas: cada proyecto es un archivo `.pizarra` dentro de
+//! `~/Documents/Pizarra/Proyectos`, que puede tener subcarpetas.
+//! Borrar es mover a la Papelera de macOS (se puede recuperar).
+
+use crate::model::Layout;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+pub const EXT: &str = "pizarra";
+
+pub fn root() -> PathBuf {
+    let r = dirs::document_dir().unwrap_or_else(|| PathBuf::from(".")).join("Pizarra").join("Proyectos");
+    let _ = std::fs::create_dir_all(&r);
+    r
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub modified: SystemTime,
+    /// Formato del proyecto (leído del principio del archivo).
+    pub layout: Option<Layout>,
+    /// Elementos dentro (subcarpetas + proyectos) si es carpeta.
+    pub count: usize,
+}
+
+/// Contenido de una carpeta: primero carpetas (por nombre), luego proyectos
+/// (el más reciente primero).
+pub fn list(dir: &Path) -> Vec<Entry> {
+    let mut v: Vec<Entry> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let meta = e.metadata().ok()?;
+            let name = path.file_stem()?.to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if meta.is_dir() {
+                let count = std::fs::read_dir(&path).map(|r| r.flatten().filter(|e| is_visible(&e.path())).count()).unwrap_or(0);
+                Some(Entry { name, path, is_dir: true, modified, layout: None, count })
+            } else if path.extension().is_some_and(|x| x == EXT) {
+                let layout = peek_layout(&path);
+                Some(Entry { name, path, is_dir: false, modified, layout, count: 0 })
+            } else {
+                None
+            }
+        })
+        .collect();
+    v.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (true, true) => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        (false, false) => b.modified.cmp(&a.modified),
+    });
+    v
+}
+
+fn is_visible(p: &Path) -> bool {
+    let hidden = p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
+    !hidden && (p.is_dir() || p.extension().is_some_and(|x| x == EXT))
+}
+
+/// Lee solo el formato (va al principio del JSON), sin cargar las imágenes.
+fn peek_layout(path: &Path) -> Option<Layout> {
+    use std::io::Read;
+    let mut buf = vec![0u8; 256];
+    let n = std::fs::File::open(path).ok()?.read(&mut buf).ok()?;
+    let head = String::from_utf8_lossy(&buf[..n]);
+    if head.contains("\"layout\":\"Infinite\"") {
+        Some(Layout::Infinite)
+    } else if head.contains("\"layout\":{\"A4\"") {
+        Some(Layout::A4 { pages: 1, landscape: head.contains("\"landscape\":true") })
+    } else {
+        None
+    }
+}
+
+/// Todas las carpetas bajo la raíz (para "Mover a…"), con la raíz primero.
+pub fn all_folders() -> Vec<PathBuf> {
+    fn walk(d: &Path, out: &mut Vec<PathBuf>) {
+        out.push(d.to_path_buf());
+        let mut subs: Vec<PathBuf> = std::fs::read_dir(d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && is_visible(p))
+            .collect();
+        subs.sort();
+        for s in subs {
+            walk(&s, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&root(), &mut out);
+    out
+}
+
+/// Nombre de carpeta relativo a la raíz ("Proyectos/Clase/Tema 1").
+pub fn display(dir: &Path) -> String {
+    let r = root();
+    match dir.strip_prefix(&r) {
+        Ok(rel) if rel.as_os_str().is_empty() => "Proyectos".into(),
+        Ok(rel) => format!("Proyectos/{}", rel.to_string_lossy()),
+        Err(_) => dir.to_string_lossy().into_owned(),
+    }
+}
+
+/// Quita caracteres que no valen en un nombre de archivo.
+pub fn sanitize(name: &str) -> String {
+    let s: String = name.chars().map(|c| if matches!(c, '/' | ':' | '\\') { '-' } else { c }).collect();
+    let s = s.trim().trim_start_matches('.').to_owned();
+    if s.is_empty() { "Sin título".into() } else { s }
+}
+
+/// Ruta libre en `dir` para `name` (añade " 2", " 3"… si ya existe).
+pub fn unique(dir: &Path, name: &str, ext: Option<&str>) -> PathBuf {
+    let name = sanitize(name);
+    let make = |n: &str| match ext {
+        Some(e) => dir.join(format!("{n}.{e}")),
+        None => dir.join(n),
+    };
+    let mut p = make(&name);
+    let mut i = 2;
+    while p.exists() {
+        p = make(&format!("{name} {i}"));
+        i += 1;
+    }
+    p
+}
+
+pub fn create_folder(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let p = unique(dir, name, None);
+    std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let dir = path.parent().ok_or("ruta no válida")?;
+    let ext = if path.is_dir() { None } else { Some(EXT) };
+    let current = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    if sanitize(new_name) == current {
+        return Ok(path.to_path_buf());
+    }
+    let to = unique(dir, new_name, ext);
+    std::fs::rename(path, &to).map_err(|e| e.to_string())?;
+    Ok(to)
+}
+
+pub fn duplicate(path: &Path) -> Result<PathBuf, String> {
+    let dir = path.parent().ok_or("ruta no válida")?;
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let to = unique(dir, &format!("{stem} copia"), Some(EXT));
+    std::fs::copy(path, &to).map_err(|e| e.to_string())?;
+    Ok(to)
+}
+
+pub fn move_to(path: &Path, dir: &Path) -> Result<PathBuf, String> {
+    if path.is_dir() && dir.starts_with(path) {
+        return Err("no se puede mover una carpeta dentro de sí misma".into());
+    }
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = if path.is_dir() { None } else { Some(EXT) };
+    let to = unique(dir, &stem, ext);
+    std::fs::rename(path, &to).map_err(|e| e.to_string())?;
+    Ok(to)
+}
+
+/// Mueve a la Papelera de macOS (~/.Trash), de donde se puede recuperar.
+pub fn trash(path: &Path) -> Result<PathBuf, String> {
+    let bin = dirs::home_dir().ok_or("sin carpeta personal")?.join(".Trash");
+    std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+    let name = path.file_name().ok_or("ruta no válida")?.to_string_lossy().into_owned();
+    let mut to = bin.join(&name);
+    let mut i = 2;
+    while to.exists() {
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        to = match path.extension() {
+            Some(e) if !path.is_dir() => bin.join(format!("{stem} {i}.{}", e.to_string_lossy())),
+            _ => bin.join(format!("{stem} {i}")),
+        };
+        i += 1;
+    }
+    std::fs::rename(path, &to).map_err(|e| e.to_string())?;
+    Ok(to)
+}
+
+/// "hace 5 min", "hace 3 h", "hace 2 días"…
+pub fn ago(t: SystemTime) -> String {
+    let s = SystemTime::now().duration_since(t).map(|d| d.as_secs()).unwrap_or(0);
+    match s {
+        0..=59 => "ahora mismo".into(),
+        60..=3599 => format!("hace {} min", s / 60),
+        3600..=86_399 => format!("hace {} h", s / 3600),
+        86_400..=172_799 => "ayer".into(),
+        _ => format!("hace {} días", s / 86_400),
+    }
+}
+
+fn last_file() -> Option<PathBuf> {
+    dirs::document_dir().map(|d| d.join("Pizarra").join("ultimo-proyecto.txt"))
+}
+
+/// Proyecto abierto la última vez (para reabrirlo al arrancar).
+pub fn last_project() -> Option<PathBuf> {
+    let p = PathBuf::from(std::fs::read_to_string(last_file()?).ok()?.trim());
+    p.exists().then_some(p)
+}
+
+pub fn set_last_project(p: Option<&Path>) {
+    if let Some(f) = last_file() {
+        match p {
+            Some(p) => {
+                let _ = std::fs::write(f, p.to_string_lossy().as_bytes());
+            }
+            None => {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_and_sanitize() {
+        let dir = std::env::temp_dir().join(format!("pizarra-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = unique(&dir, "Clase: tema/1", Some(EXT));
+        assert_eq!(a.file_name().unwrap(), "Clase- tema-1.pizarra");
+        std::fs::write(&a, "{\"layout\":{\"A4\":{\"pages\":2,\"landscape\":true}},\"items\":[]}").unwrap();
+        let b = unique(&dir, "Clase: tema/1", Some(EXT));
+        assert_eq!(b.file_name().unwrap(), "Clase- tema-1 2.pizarra");
+        let l = list(&dir);
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].layout, Some(Layout::A4 { pages: 1, landscape: true }));
+        let r = rename(&a, "Nuevo nombre").unwrap();
+        assert!(r.ends_with("Nuevo nombre.pizarra") && r.exists() && !a.exists());
+        let sub = create_folder(&dir, "Sub").unwrap();
+        let m = move_to(&r, &sub).unwrap();
+        assert!(m.starts_with(&sub) && m.exists());
+        assert!(move_to(&sub, &sub).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

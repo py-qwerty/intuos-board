@@ -4,7 +4,9 @@ use crate::background::{self, Background, Paper, Pattern};
 use crate::ink::{self, InkBuilder, InkSettings, Transform};
 use crate::model::*;
 use crate::theme::{self, ACCENT, Glass, Icon};
+use crate::model::Layout;
 use crate::pen::{self, PenReader, PenSample};
+use crate::projects;
 use crate::gestures::Action;
 use crate::touch::{self, TouchPad};
 use eframe::egui::{
@@ -75,6 +77,28 @@ enum Popup {
     Background,
     Menu,
     Ink,
+    Projects,
+}
+
+/// Formulario abierto en el gestor de proyectos.
+#[derive(Clone, PartialEq, Default)]
+enum Form {
+    #[default]
+    None,
+    NewProject,
+    NewFolder,
+    Rename(PathBuf),
+}
+
+/// Estado del gestor de proyectos y carpetas.
+#[derive(Default)]
+struct ProjectsUi {
+    dir: PathBuf,
+    entries: Vec<projects::Entry>,
+    form: Form,
+    name: String,
+    layout: Layout,
+    focus_name: bool,
 }
 
 /// Estadísticas del último frame (panel de rendimiento).
@@ -131,6 +155,11 @@ pub struct Pizarra {
     touch_center: Option<Pos2>,
     /// El ratón está sobre el lienzo (no sobre un panel).
     canvas_hovered: bool,
+    /// Encuadrar el documento en cuanto se conozca el tamaño del lienzo.
+    fit_on_next_frame: bool,
+    /// El clic (o el toque del lápiz) que cerró un panel no debe pintar:
+    /// se ignora la herramienta hasta que se suelte.
+    swallow_press: bool,
     /// Velocidad del lienzo (px/s) para la inercia propia.
     pan_vel: Vec2,
     /// Se puede deslizar: los dedos se han levantado.
@@ -146,6 +175,7 @@ pub struct Pizarra {
 
     textures: HashMap<u64, TextureHandle>,
     file: Option<PathBuf>,
+    pm: ProjectsUi,
     dirty: bool,
     last_autosave: f64,
     status: Option<(String, f64)>,
@@ -184,6 +214,8 @@ impl Pizarra {
             pen_last_near: f64::MIN,
             touch_center: None,
             canvas_hovered: false,
+            fit_on_next_frame: false,
+            swallow_press: false,
             pan_vel: Vec2::ZERO,
             glide: false,
             pan_from_tablet: false,
@@ -193,11 +225,14 @@ impl Pizarra {
             debug_log: Default::default(),
             textures: HashMap::new(),
             file: None,
+            pm: ProjectsUi::default(),
             dirty: false,
             last_autosave: 0.0,
             status: None,
         };
-        if let Some(doc) = autosave_path()
+        let last = projects::last_project();
+        let source = last.clone().or_else(autosave_path);
+        if let Some(doc) = source
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice::<Doc>(&b).ok())
         {
@@ -205,8 +240,17 @@ impl Pizarra {
             if app.doc.background.paper.is_dark() {
                 app.color = PALETTE[6];
             }
-            app.flash("Recuperado tu último trabajo", 0.0);
+            match &last {
+                Some(p) => app.flash(format!("Abierto · {}", project_name(p)), 0.0),
+                None => app.flash("Recuperado tu último trabajo", 0.0),
+            }
+            app.file = last;
+            app.fit_on_next_frame = app.doc.layout.is_pages();
         }
+        // Se empieza siempre en el gestor de proyectos. Si aún no hay ninguno,
+        // directamente con el formulario de "Nuevo proyecto" abierto.
+        let empty = projects::list(&projects::root()).is_empty();
+        app.open_projects(if empty { Form::NewProject } else { Form::None });
         app.apply_visuals(&cc.egui_ctx);
         app
     }
@@ -359,9 +403,12 @@ impl Pizarra {
     fn save(&mut self, save_as: bool, now: f64) {
         let path = match (&self.file, save_as) {
             (Some(p), false) => Some(p.clone()),
+            // Sin proyecto: se crea uno en la carpeta de proyectos.
+            (None, false) => Some(projects::unique(&projects::root(), "Sin título", Some(projects::EXT))),
             _ => rfd::FileDialog::new()
                 .add_filter("Pizarra", &["pizarra"])
-                .set_file_name("pizarra.pizarra")
+                .set_directory(projects::root())
+                .set_file_name(format!("{}.pizarra", self.file.as_deref().map(project_name).unwrap_or_else(|| "Sin título".into())))
                 .save_file(),
         };
         let Some(path) = path else { return };
@@ -370,9 +417,11 @@ impl Pizarra {
             .and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()));
         match res {
             Ok(()) => {
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                self.flash(format!("Guardado · {name}"), now);
+                self.flash(format!("Guardado · {}", project_name(&path)), now);
+                projects::set_last_project(Some(&path));
                 self.file = Some(path);
+                self.dirty = false;
+                self.refresh_projects();
             }
             Err(e) => self.flash(format!("No se pudo guardar: {e}"), now),
         }
@@ -392,9 +441,13 @@ impl Pizarra {
                 self.set_background(ctx, bg);
                 self.textures.clear();
                 self.after_doc_swap();
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                self.flash(format!("Abierto · {name}"), now);
+                self.flash(format!("Abierto · {}", project_name(&path)), now);
+                projects::set_last_project(Some(&path));
                 self.file = Some(path);
+                self.dirty = false;
+                self.undo.clear();
+                self.redo.clear();
+                self.fit_document();
             }
             Err(e) => self.flash(format!("No se pudo abrir: {e}"), now),
         }
@@ -405,7 +458,8 @@ impl Pizarra {
             return;
         }
         self.last_autosave = now;
-        if let Some(p) = autosave_path() {
+        // Con un proyecto abierto se guarda en él; si no, en el autoguardado.
+        if let Some(p) = self.file.clone().or_else(autosave_path) {
             if let Some(dir) = p.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
@@ -424,6 +478,32 @@ impl Pizarra {
             return;
         }
         let g = self.glass();
+
+        // Proyecto abierto (arriba a la izquierda, tras los botones de la ventana)
+        egui::Area::new(egui::Id::unique("project-chip"))
+            .anchor(Align2::LEFT_TOP, vec2(84.0, 14.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                g.frame().inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let name = self.file.as_deref().map(project_name).unwrap_or_else(|| "Sin guardar".into());
+                        let fmt = match self.doc.layout {
+                            Layout::Infinite => String::new(),
+                            Layout::A4 { pages, .. } => format!("  ·  A4 · {pages} pág."),
+                        };
+                        let mark = if self.file.is_some() && !self.dirty { "" } else { "  •" };
+                        let r = g.text_button(ui, &format!("{name}{fmt}{mark}")).on_hover_text("Proyectos y carpetas  (⌘P)");
+                        if r.clicked() {
+                            if self.popup == Popup::Projects {
+                                self.popup = Popup::None;
+                            } else {
+                                self.open_projects(Form::None);
+                            }
+                        }
+                    });
+                });
+            });
 
         // Barra de herramientas (arriba, centrada)
         egui::Area::new(egui::Id::unique("toolbar"))
@@ -500,6 +580,7 @@ impl Pizarra {
             Popup::Background => self.background_popup(ctx, popup_pos),
             Popup::Menu => self.menu_popup(ctx, popup_pos, now, center, view_w),
             Popup::Ink => self.ink_popup(ctx, popup_pos),
+            Popup::Projects => self.projects_popup(ctx, now),
             Popup::None => {}
         }
 
@@ -522,7 +603,7 @@ impl Pizarra {
                             self.zoom_at(c, 1.25);
                         }
                         if g.icon_button(ui, false, "Ver todo", Icon::Fit).clicked() {
-                            self.fit_all();
+                            self.fit_document();
                         }
                     });
                 });
@@ -752,13 +833,11 @@ impl Pizarra {
                         ui.painter().text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, shortcut, FontId::proportional(12.0), g.dim());
                         r.clicked()
                     };
-                    if item(ui, "Nuevo lienzo", "") {
-                        self.checkpoint();
-                        let bg = self.doc.background;
-                        self.doc = Doc { background: bg, ..Doc::default() };
-                        self.file = None;
-                        self.after_doc_swap();
-                        self.popup = Popup::None;
+                    if item(ui, "Proyectos…", "⌘P") {
+                        self.open_projects(Form::None);
+                    }
+                    if item(ui, "Nuevo proyecto…", "⌘N") {
+                        self.open_projects(Form::NewProject);
                     }
                     if item(ui, "Abrir…", "⌘O") {
                         self.popup = Popup::None;
@@ -772,6 +851,10 @@ impl Pizarra {
                         self.popup = Popup::None;
                         self.save(true, now);
                     }
+                    if item(ui, "Exportar PDF…", "⌘E") {
+                        self.popup = Popup::None;
+                        self.export_pdf(now);
+                    }
                     if item(ui, "Insertar imagen…", "") {
                         self.popup = Popup::None;
                         self.insert_image_dialog(now, center, view_w);
@@ -783,6 +866,37 @@ impl Pizarra {
                     ui.separator();
                     ui.add_space(4.0);
                     ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.label(egui::RichText::new("Formato").size(12.0).color(g.dim()));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let cur = self.doc.layout;
+                        for (label, l) in [
+                            ("Infinito", Layout::Infinite),
+                            ("A4 vertical", Layout::A4 { pages: 1, landscape: false }),
+                            ("A4 horiz.", Layout::A4 { pages: 1, landscape: true }),
+                        ] {
+                            let on = match (cur, l) {
+                                (Layout::Infinite, Layout::Infinite) => true,
+                                (Layout::A4 { landscape: a, .. }, Layout::A4 { landscape: b, .. }) => a == b,
+                                _ => false,
+                            };
+                            if ui.selectable_label(on, label).clicked() && !on {
+                                self.set_layout(l, now);
+                            }
+                        }
+                    });
+                    if let Layout::A4 { pages, .. } = self.doc.layout {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(format!("{pages} página{}", if pages == 1 { "" } else { "s" })).color(g.fg()));
+                            if g.text_button(ui, "+ página").clicked() {
+                                self.add_page(now);
+                            }
+                            if pages > 1 && g.text_button(ui, "− última").clicked() {
+                                self.remove_last_page(now);
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
                     ui.label(egui::RichText::new("Táctil de la tableta").size(12.0).color(g.dim()));
                     ui.add(egui::Slider::new(&mut self.ink.touch_sensitivity, 500.0..=8000.0).logarithmic(true).show_value(false).text("sensibilidad"));
                     ui.checkbox(&mut self.debug, "Modo debug (tecla D)");
@@ -984,7 +1098,7 @@ impl Pizarra {
                 self.focus = !self.focus;
                 self.popup = Popup::None;
             }
-            Action::FitAll => self.fit_all(),
+            Action::FitAll => self.fit_document(),
             Action::Zoom100 => {
                 let c = self.canvas_rect.center();
                 self.zoom_at(c, 1.0 / self.zoom);
@@ -994,6 +1108,147 @@ impl Pizarra {
             self.flash(a.label(), now);
         }
         ctx.request_repaint();
+    }
+
+    /// Encuadra el documento: la primera página en A4, todo en infinito.
+    fn fit_document(&mut self) {
+        if let Some(first) = self.doc.layout.pages().first().copied() {
+            // Hueco libre entre la barra de arriba y los controles de abajo.
+            let view = Rect::from_min_max(
+                self.canvas_rect.min + vec2(40.0, 64.0),
+                self.canvas_rect.max - vec2(40.0, 64.0),
+            );
+            if view.is_positive() {
+                // La página entera a la vista (ancho y alto).
+                self.zoom = (view.width() / first.width()).min(view.height() / first.height()).clamp(0.1, 2.0);
+                let c = view.center() - self.canvas_rect.min;
+                self.offset = c - first.center().to_vec2() * self.zoom;
+            }
+        } else {
+            self.fit_all();
+        }
+    }
+
+    /// Cambia el formato (infinito / A4). Pone las páginas que hagan falta
+    /// para que quepa lo que ya hay dibujado.
+    fn set_layout(&mut self, layout: Layout, now: f64) {
+        if self.doc.layout == layout {
+            return;
+        }
+        self.checkpoint();
+        self.doc.layout = match layout {
+            Layout::A4 { landscape, .. } => {
+                let probe = Layout::A4 { pages: 1, landscape };
+                let bottom = self.doc.content_bounds().map_or(0.0, |b| b.max.y);
+                Layout::A4 { pages: probe.pages_for(bottom), landscape }
+            }
+            l => l,
+        };
+        self.fit_document();
+        self.flash(
+            match self.doc.layout {
+                Layout::Infinite => "Lienzo infinito".to_owned(),
+                Layout::A4 { landscape: false, .. } => "A4 vertical".to_owned(),
+                Layout::A4 { landscape: true, .. } => "A4 horizontal".to_owned(),
+            },
+            now,
+        );
+    }
+
+    fn add_page(&mut self, now: f64) {
+        if let Layout::A4 { pages, landscape } = self.doc.layout {
+            self.checkpoint();
+            self.doc.layout = Layout::A4 { pages: pages + 1, landscape };
+            self.flash(format!("Página {} añadida", pages + 1), now);
+        }
+    }
+
+    fn remove_last_page(&mut self, now: f64) {
+        if let Layout::A4 { pages, landscape } = self.doc.layout {
+            if pages > 1 {
+                self.checkpoint();
+                self.doc.layout = Layout::A4 { pages: pages - 1, landscape };
+                self.flash(format!("Quedan {} páginas", pages - 1), now);
+            }
+        }
+    }
+
+    fn export_pdf(&mut self, now: f64) {
+        let name = self.file.as_deref().map(project_name).unwrap_or_else(|| "Pizarra".into());
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("PDF", &["pdf"])
+            .set_directory(dirs::document_dir().unwrap_or_default())
+            .set_file_name(format!("{name}.pdf"))
+            .save_file()
+        else {
+            return;
+        };
+        match crate::pdf::export(&self.doc, &path) {
+            Ok(n) => {
+                let pages = if n == 1 { "1 página".to_owned() } else { format!("{n} páginas") };
+                self.flash(format!("PDF exportado · {pages}"), now);
+            }
+            Err(e) => self.flash(format!("No se pudo exportar: {e}"), now),
+        }
+    }
+
+    /// Crea un proyecto nuevo en la carpeta del gestor y lo abre.
+    fn new_project(&mut self, ctx: &egui::Context, name: &str, layout: Layout, now: f64) {
+        if self.dirty {
+            self.last_autosave = f64::MIN;
+            self.autosave(now);
+        }
+        let dir = if self.pm.dir.as_os_str().is_empty() { projects::root() } else { self.pm.dir.clone() };
+        let path = projects::unique(&dir, name, Some(projects::EXT));
+        let bg = self.doc.background;
+        let doc = Doc { layout, background: bg, ..Doc::default() };
+        match serde_json::to_vec(&doc).map_err(|e| e.to_string()).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())) {
+            Ok(()) => {
+                self.doc = doc;
+                self.undo.clear();
+                self.redo.clear();
+                self.textures.clear();
+                self.after_doc_swap();
+                self.set_background(ctx, bg);
+                self.dirty = false;
+                projects::set_last_project(Some(&path));
+                self.flash(format!("Proyecto nuevo · {}", project_name(&path)), now);
+                self.file = Some(path);
+                self.fit_document();
+                self.popup = Popup::None;
+            }
+            Err(e) => self.flash(format!("No se pudo crear: {e}"), now),
+        }
+    }
+
+    fn refresh_projects(&mut self) {
+        if self.pm.dir.as_os_str().is_empty() || !self.pm.dir.exists() {
+            self.pm.dir = projects::root();
+        }
+        self.pm.entries = projects::list(&self.pm.dir);
+    }
+
+    fn open_projects(&mut self, form: Form) {
+        if self.pm.dir.as_os_str().is_empty() {
+            // Empezar en la carpeta del proyecto abierto.
+            self.pm.dir = self
+                .file
+                .as_deref()
+                .and_then(|f| f.parent())
+                .filter(|d| d.starts_with(projects::root()))
+                .map(|d| d.to_path_buf())
+                .unwrap_or_else(projects::root);
+        }
+        self.refresh_projects();
+        self.pm.name = match form {
+            Form::NewProject => "Sin título".into(),
+            Form::NewFolder => "Carpeta nueva".into(),
+            _ => String::new(),
+        };
+        self.pm.layout = self.doc.layout.is_pages().then_some(Layout::A4 { pages: 1, landscape: false }).unwrap_or_default();
+        self.pm.focus_name = form != Form::None;
+        self.pm.form = form;
+        self.popup = Popup::Projects;
     }
 
     fn fit_all(&mut self) {
@@ -1249,7 +1504,15 @@ impl Pizarra {
 
         // --- Herramientas
         let pen_active = !self.pen_frame.is_empty() || self.pen.in_range();
-        if !panning {
+        if self.swallow_press {
+            let held = ctx.input(|i| i.pointer.any_down()) || self.pen_frame.iter().any(|(_, s)| s.tip);
+            if held {
+                self.pen_frame.clear();
+            } else {
+                self.swallow_press = false;
+            }
+        }
+        if !panning && !self.swallow_press {
             match self.effective_tool() {
                 Tool::Pen | Tool::Highlighter if pen_active => self.pen_draw(response.hovered(), origin),
                 Tool::Pen | Tool::Highlighter => self.input_draw(&ctx, &response, origin, now),
@@ -1266,7 +1529,15 @@ impl Pizarra {
         }
 
         // --- Dibujo
-        background::paint(&painter, rect, origin, self.offset, self.zoom, self.doc.background);
+        if self.fit_on_next_frame {
+            self.fit_on_next_frame = false;
+            self.fit_document();
+        }
+        if self.doc.layout.is_pages() {
+            self.paint_pages(&ui, &painter, rect, origin, now);
+        } else {
+            background::paint(&painter, rect, origin, self.offset, self.zoom, self.doc.background);
+        }
         self.paint_items(&ctx, &painter, origin);
 
         // Selección
@@ -1313,7 +1584,12 @@ impl Pizarra {
         // Pista inicial
         if self.doc.items.is_empty() && self.builder.is_none() {
             let c = self.glass().dim();
-            painter.text(rect.center() - vec2(0.0, 14.0), Align2::CENTER_CENTER, "Lienzo infinito", FontId::proportional(22.0), c);
+            let title = match self.doc.layout {
+                Layout::Infinite => "Lienzo infinito",
+                Layout::A4 { landscape: false, .. } => "Página A4",
+                Layout::A4 { landscape: true, .. } => "Página A4 horizontal",
+            };
+            painter.text(rect.center() - vec2(0.0, 14.0), Align2::CENTER_CENTER, title, FontId::proportional(22.0), c);
             painter.text(
                 rect.center() + vec2(0.0, 16.0),
                 Align2::CENTER_CENTER,
@@ -1692,6 +1968,364 @@ impl Pizarra {
         }
     }
 
+    // ---------------------------------------------------------------- páginas A4
+
+    /// Mesa gris con las páginas A4 encima (sombra, papel y patrón), su número
+    /// y el botón para añadir otra al final.
+    fn paint_pages(&mut self, ui: &egui::Ui, painter: &egui::Painter, rect: Rect, origin: Pos2, now: f64) {
+        let dark = self.doc.background.paper.is_dark();
+        let g = self.glass();
+        painter.rect_filled(rect, 0.0, if dark { Color32::from_rgb(12, 13, 16) } else { Color32::from_rgb(222, 223, 228) });
+        let pages = self.doc.layout.pages();
+        for (i, pr) in pages.iter().enumerate() {
+            let sr = Rect::from_two_pos(self.to_screen(origin, pr.min), self.to_screen(origin, pr.max));
+            if !sr.expand(30.0).intersects(rect) {
+                continue;
+            }
+            painter.add(
+                egui::Shadow { offset: [0, 6], blur: 26, spread: 0, color: Color32::from_black_alpha(if dark { 140 } else { 42 }) }
+                    .as_shape(sr, egui::CornerRadius::ZERO),
+            );
+            let clip = painter.with_clip_rect(sr.intersect(rect));
+            background::paint(&clip, sr, origin, self.offset, self.zoom, self.doc.background);
+            painter.text(
+                pos2(sr.max.x, sr.max.y + 8.0),
+                Align2::RIGHT_TOP,
+                format!("{} / {}", i + 1, pages.len()),
+                FontId::proportional(11.5),
+                g.dim(),
+            );
+        }
+        if let Some(last) = pages.last() {
+            let at = self.to_screen(origin, pos2(last.center().x, last.max.y)) + vec2(0.0, 34.0);
+            let r = Rect::from_center_size(at, vec2(150.0, 32.0));
+            if rect.contains_rect(r) {
+                let resp = ui.interact(r, egui::Id::unique("add-page-button"), Sense::click());
+                let fill = if resp.hovered() { ACCENT.linear_multiply(0.22) } else if dark { Color32::from_white_alpha(18) } else { Color32::from_white_alpha(170) };
+                painter.rect(r, 16.0, fill, EStroke::new(1.0, g.dim().linear_multiply(0.4)), egui::StrokeKind::Inside);
+                painter.text(r.center(), Align2::CENTER_CENTER, "+  Añadir página", FontId::proportional(13.0), g.fg());
+                if resp.clicked() {
+                    self.add_page(now);
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- gestor de proyectos
+
+    fn projects_popup(&mut self, ctx: &egui::Context, now: f64) {
+        #[derive(Clone)]
+        enum Act {
+            Nav(PathBuf),
+            Open(PathBuf),
+            Submit,
+            Cancel,
+            Form(Form),
+            Duplicate(PathBuf),
+            Move(PathBuf, PathBuf),
+            Trash(PathBuf),
+            OpenFile,
+            Close,
+        }
+        let g = self.glass();
+        let screen = ctx.content_rect();
+        let size = vec2((screen.width() - 120.0).clamp(600.0, 1400.0), (screen.height() - 140.0).max(380.0));
+        let mut act: Option<Act> = None;
+
+        // Fondo oscurecido: clic fuera = cerrar.
+        egui::Area::new(egui::Id::unique("pm-backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let r = ui.allocate_rect(screen, Sense::click());
+                ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(if g.dark { 110 } else { 60 }));
+                if r.clicked() {
+                    act = Some(Act::Close);
+                }
+            });
+
+        let current = self.file.clone();
+        let root = projects::root();
+        egui::Area::new(egui::Id::unique("pm-window"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::CENTER_CENTER)
+            .fixed_pos(screen.center())
+            .show(ctx, |ui| {
+                let solid = if g.dark { Color32::from_rgb(30, 32, 38) } else { Color32::from_rgb(248, 248, 250) };
+                g.frame().fill(solid).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
+                    ui.set_width(size.x);
+                    ui.set_min_height(size.y);
+
+                    // --- Cabecera: título, ruta y acciones (todo centrado en una línea)
+                    ui.horizontal(|ui| {
+                        // Altura fija: así todo (títulos, ruta y botones) queda centrado en la misma línea.
+                        ui.set_min_height(34.0);
+                        ui.label(egui::RichText::new("Proyectos").size(20.0).strong().color(g.fg()));
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new("|").size(16.0).color(g.dim().linear_multiply(0.5)));
+                        ui.add_space(6.0);
+                        let mut crumbs = vec![("Inicio".to_owned(), root.clone())];
+                        if let Ok(rel) = self.pm.dir.strip_prefix(&root) {
+                            let mut acc = root.clone();
+                            for c in rel.components() {
+                                acc = acc.join(c);
+                                crumbs.push((c.as_os_str().to_string_lossy().into_owned(), acc.clone()));
+                            }
+                        }
+                        let n = crumbs.len();
+                        for (i, (name, path)) in crumbs.into_iter().enumerate() {
+                            if i > 0 {
+                                ui.label(egui::RichText::new("›").color(g.dim()));
+                            }
+                            if i + 1 == n {
+                                ui.label(egui::RichText::new(name).strong().color(g.fg()));
+                            } else if g.text_button(ui, &name).clicked() {
+                                act = Some(Act::Nav(path));
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if g.text_button(ui, "Cerrar").on_hover_text("Volver al lienzo  (Esc)").clicked() {
+                                act = Some(Act::Close);
+                            }
+                            if g.text_button(ui, "Abrir archivo…").clicked() {
+                                act = Some(Act::OpenFile);
+                            }
+                            if g.text_button(ui, "Nueva carpeta").clicked() {
+                                act = Some(Act::Form(Form::NewFolder));
+                            }
+                            if g.text_button(ui, "+ Nuevo proyecto").clicked() {
+                                act = Some(Act::Form(Form::NewProject));
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    // --- Formulario (nuevo proyecto / carpeta / renombrar)
+                    if self.pm.form != Form::None {
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(if g.dark { Color32::from_white_alpha(10) } else { Color32::from_black_alpha(8) })
+                            .corner_radius(10.0)
+                            .inner_margin(egui::Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.set_min_height(32.0);
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let title = match &self.pm.form {
+                                        Form::NewProject => "Nuevo proyecto".to_owned(),
+                                        Form::NewFolder => "Nueva carpeta".to_owned(),
+                                        Form::Rename(p) => format!("Renombrar «{}»", project_name(p)),
+                                        Form::None => String::new(),
+                                    };
+                                    ui.label(egui::RichText::new(title).strong().color(g.fg()));
+                                    let te = ui.add(
+                                        egui::TextEdit::singleline(&mut self.pm.name)
+                                            .desired_width(300.0)
+                                            .margin(egui::Margin::symmetric(8, 6))
+                                            .hint_text("Nombre"),
+                                    );
+                                    if self.pm.focus_name {
+                                        te.request_focus();
+                                        self.pm.focus_name = false;
+                                    }
+                                    if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                        act = Some(Act::Submit);
+                                    }
+                                    if self.pm.form == Form::NewProject {
+                                        ui.add_space(8.0);
+                                        ui.label(egui::RichText::new("Lienzo").color(g.dim()));
+                                        for (label, l) in [
+                                            ("Infinito", Layout::Infinite),
+                                            ("A4 vertical", Layout::A4 { pages: 1, landscape: false }),
+                                            ("A4 horizontal", Layout::A4 { pages: 1, landscape: true }),
+                                        ] {
+                                            ui.selectable_value(&mut self.pm.layout, l, label);
+                                        }
+                                    }
+                                    let ok = match self.pm.form {
+                                        Form::Rename(_) => "Renombrar",
+                                        _ => "Crear",
+                                    };
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if g.text_button(ui, "Cancelar").clicked() {
+                                            act = Some(Act::Cancel);
+                                        }
+                                        let b = egui::Button::new(egui::RichText::new(ok).strong().color(Color32::WHITE))
+                                            .fill(ACCENT)
+                                            .corner_radius(8.0)
+                                            .min_size(vec2(84.0, 30.0));
+                                        if ui.add(b).clicked() {
+                                            act = Some(Act::Submit);
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                    ui.add_space(10.0);
+
+                    // --- Cuadrícula de carpetas y proyectos
+                    let folders = projects::all_folders();
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        if self.pm.entries.is_empty() {
+                            ui.add_space((ui.available_height() * 0.35).max(40.0));
+                            ui.vertical_centered(|ui| {
+                                let (r, _) = ui.allocate_exact_size(vec2(64.0, 54.0), Sense::hover());
+                                Icon::Folder.paint(ui.painter(), r, g.dim().linear_multiply(0.6));
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new("Esta carpeta está vacía").size(15.0).color(g.fg()));
+                                ui.label(egui::RichText::new("Crea un proyecto o una carpeta con los botones de arriba.").color(g.dim()));
+                            });
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
+                            for e in self.pm.entries.clone() {
+                                let is_current = current.as_deref() == Some(e.path.as_path());
+                                let r = project_tile(ui, &e, is_current, g);
+                                if r.clicked() {
+                                    act = Some(if e.is_dir { Act::Nav(e.path.clone()) } else { Act::Open(e.path.clone()) });
+                                }
+                                r.context_menu(|ui| {
+                                    if ui.button(if e.is_dir { "Abrir carpeta" } else { "Abrir" }).clicked() {
+                                        act = Some(if e.is_dir { Act::Nav(e.path.clone()) } else { Act::Open(e.path.clone()) });
+                                    }
+                                    if ui.button("Renombrar…").clicked() {
+                                        act = Some(Act::Form(Form::Rename(e.path.clone())));
+                                    }
+                                    if !e.is_dir && ui.button("Duplicar").clicked() {
+                                        act = Some(Act::Duplicate(e.path.clone()));
+                                    }
+                                    ui.menu_button("Mover a", |ui| {
+                                        for f in &folders {
+                                            let here = e.path.parent() == Some(f.as_path());
+                                            let inside = e.is_dir && f.starts_with(&e.path);
+                                            if ui.add_enabled(!here && !inside, egui::Button::new(projects::display(f))).clicked() {
+                                                act = Some(Act::Move(e.path.clone(), f.clone()));
+                                            }
+                                        }
+                                    });
+                                    ui.separator();
+                                    if ui.button("Mover a la papelera").clicked() {
+                                        act = Some(Act::Trash(e.path.clone()));
+                                    }
+                                });
+                            }
+                        });
+                    });
+                });
+            });
+
+        // --- Acciones (fuera de los cierres para poder tocar self)
+        let Some(a) = act else { return };
+        self.swallow_press = true;
+        let in_path = |file: &Option<PathBuf>, p: &PathBuf| file.as_ref().is_some_and(|f| f == p || f.starts_with(p));
+        match a {
+            Act::Close => self.popup = Popup::None,
+            Act::Cancel => self.pm.form = Form::None,
+            Act::Nav(d) => {
+                self.pm.dir = d;
+                self.pm.form = Form::None;
+                self.refresh_projects();
+            }
+            Act::Form(f) => {
+                self.pm.name = match &f {
+                    Form::NewProject => "Sin título".into(),
+                    Form::NewFolder => "Carpeta nueva".into(),
+                    Form::Rename(p) => project_name(p),
+                    Form::None => String::new(),
+                };
+                self.pm.focus_name = true;
+                self.pm.form = f;
+            }
+            Act::Open(p) => {
+                if self.file.as_ref() != Some(&p) {
+                    if self.dirty {
+                        self.last_autosave = f64::MIN;
+                        self.autosave(now);
+                    }
+                    self.open(ctx, Some(p), now);
+                }
+                self.popup = Popup::None;
+            }
+            Act::OpenFile => {
+                self.popup = Popup::None;
+                self.open(ctx, None, now);
+            }
+            Act::Submit => {
+                let name = self.pm.name.clone();
+                match self.pm.form.clone() {
+                    Form::NewProject => {
+                        let l = self.pm.layout;
+                        self.pm.form = Form::None;
+                        self.new_project(ctx, &name, l, now);
+                    }
+                    Form::NewFolder => match projects::create_folder(&self.pm.dir, &name) {
+                        Ok(p) => {
+                            self.flash(format!("Carpeta creada · {}", project_name(&p)), now);
+                            self.pm.form = Form::None;
+                        }
+                        Err(e) => self.flash(format!("No se pudo crear la carpeta: {e}"), now),
+                    },
+                    Form::Rename(p) => match projects::rename(&p, &name) {
+                        Ok(to) => {
+                            if in_path(&self.file, &p) {
+                                let f = self.file.take().unwrap();
+                                let nf = to.join(f.strip_prefix(&p).unwrap_or(std::path::Path::new("")));
+                                let nf = if f == p { to.clone() } else { nf };
+                                projects::set_last_project(Some(&nf));
+                                self.file = Some(nf);
+                            }
+                            self.flash(format!("Renombrado · {}", project_name(&to)), now);
+                            self.pm.form = Form::None;
+                        }
+                        Err(e) => self.flash(format!("No se pudo renombrar: {e}"), now),
+                    },
+                    Form::None => {}
+                }
+                self.refresh_projects();
+            }
+            Act::Duplicate(p) => {
+                match projects::duplicate(&p) {
+                    Ok(to) => self.flash(format!("Duplicado · {}", project_name(&to)), now),
+                    Err(e) => self.flash(format!("No se pudo duplicar: {e}"), now),
+                }
+                self.refresh_projects();
+            }
+            Act::Move(p, dir) => {
+                match projects::move_to(&p, &dir) {
+                    Ok(to) => {
+                        if in_path(&self.file, &p) {
+                            let f = self.file.take().unwrap();
+                            let nf = if f == p { to.clone() } else { to.join(f.strip_prefix(&p).unwrap_or(std::path::Path::new(""))) };
+                            projects::set_last_project(Some(&nf));
+                            self.file = Some(nf);
+                        }
+                        self.flash(format!("Movido a {}", projects::display(&dir)), now);
+                    }
+                    Err(e) => self.flash(format!("No se pudo mover: {e}"), now),
+                }
+                self.refresh_projects();
+            }
+            Act::Trash(p) => {
+                match projects::trash(&p) {
+                    Ok(_) => {
+                        if in_path(&self.file, &p) {
+                            // Lo que hay en pantalla se conserva en el autoguardado.
+                            self.file = None;
+                            projects::set_last_project(None);
+                            self.dirty = true;
+                        }
+                        self.flash(format!("«{}» está en la Papelera (se puede recuperar)", project_name(&p)), now);
+                    }
+                    Err(e) => self.flash(format!("No se pudo mover a la papelera: {e}"), now),
+                }
+                self.refresh_projects();
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- teclado y portapapeles
 
     fn handle_global_input(&mut self, ctx: &egui::Context, now: f64, view_center: Pos2, view_w: f32) {
@@ -1736,6 +2370,19 @@ impl Pizarra {
         }
         if cmd && pressed(Key::O) {
             self.open(ctx, None, now);
+        }
+        if cmd && pressed(Key::P) {
+            if self.popup == Popup::Projects {
+                self.popup = Popup::None;
+            } else {
+                self.open_projects(Form::None);
+            }
+        }
+        if cmd && pressed(Key::N) {
+            self.open_projects(Form::NewProject);
+        }
+        if cmd && pressed(Key::E) {
+            self.export_pdf(now);
         }
         if cmd && pressed(Key::Num0) {
             let c = self.canvas_rect.center();
@@ -1926,6 +2573,76 @@ fn preview_stroke(p: &egui::Painter, rect: Rect, s: &InkSettings, color: Color32
         ink::emit(&g, &mut mesh, &Transform { origin: rect.min.to_vec2(), zoom: 1.0 }, color, true);
         p.add(egui::Shape::mesh(mesh));
     }
+}
+
+/// Ficha de una carpeta o un proyecto en el gestor.
+fn project_tile(ui: &mut egui::Ui, e: &projects::Entry, current: bool, g: Glass) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(196.0, 168.0), Sense::click());
+    let p = ui.painter();
+    let base = if g.dark { Color32::from_white_alpha(10) } else { Color32::from_white_alpha(140) };
+    let fill = if resp.hovered() { ACCENT.linear_multiply(0.16) } else { base };
+    let border = if current { EStroke::new(2.0, ACCENT) } else { EStroke::new(1.0, g.dim().linear_multiply(0.25)) };
+    p.rect(rect, 14.0, fill, border, egui::StrokeKind::Inside);
+
+    // Miniatura
+    let art = Rect::from_min_max(rect.min + vec2(12.0, 12.0), pos2(rect.max.x - 12.0, rect.min.y + 108.0));
+    if e.is_dir {
+        let r = Rect::from_center_size(art.center(), vec2(84.0, 70.0));
+        Icon::Folder.paint(p, r, ACCENT);
+    } else {
+        let paper = if g.dark { Color32::from_rgb(38, 40, 48) } else { Color32::WHITE };
+        let page = match e.layout {
+            Some(Layout::A4 { landscape: true, .. }) => Rect::from_center_size(art.center(), vec2(96.0, 68.0)),
+            Some(Layout::A4 { .. }) => Rect::from_center_size(art.center(), vec2(66.0, 92.0)),
+            _ => art.shrink2(vec2(18.0, 6.0)),
+        };
+        p.add(egui::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(35) }.as_shape(page, egui::CornerRadius::same(3)));
+        p.rect_filled(page, 3.0, paper);
+        if matches!(e.layout, Some(Layout::A4 { .. })) {
+            for k in 0..5 {
+                let y = page.min.y + 14.0 + k as f32 * 9.0;
+                p.line_segment([pos2(page.min.x + 9.0, y), pos2(page.max.x - 9.0 - (k % 2) as f32 * 14.0, y)], EStroke::new(1.5, g.dim().linear_multiply(0.45)));
+            }
+        } else {
+            let mut y = page.min.y + 10.0;
+            while y < page.max.y - 4.0 {
+                let mut x = page.min.x + 10.0;
+                while x < page.max.x - 4.0 {
+                    p.circle_filled(pos2(x, y), 1.0, g.dim().linear_multiply(0.5));
+                    x += 12.0;
+                }
+                y += 12.0;
+            }
+        }
+    }
+
+    // Nombre y detalle
+    let mut name = e.name.clone();
+    if name.chars().count() > 24 {
+        name = name.chars().take(23).collect::<String>() + "…";
+    }
+    p.text(pos2(rect.min.x + 14.0, rect.max.y - 46.0), Align2::LEFT_TOP, name, FontId::proportional(13.5), g.fg());
+    let detail = if e.is_dir {
+        match e.count {
+            0 => "Carpeta vacía".to_owned(),
+            1 => "1 elemento".to_owned(),
+            n => format!("{n} elementos"),
+        }
+    } else {
+        let kind = match e.layout {
+            Some(Layout::A4 { landscape: true, .. }) => "A4 horizontal",
+            Some(Layout::A4 { .. }) => "A4",
+            _ => "Infinito",
+        };
+        format!("{kind} · {}", projects::ago(e.modified))
+    };
+    p.text(pos2(rect.min.x + 14.0, rect.max.y - 26.0), Align2::LEFT_TOP, detail, FontId::proportional(11.5), g.dim());
+    resp
+}
+
+/// Nombre del proyecto a partir de su archivo.
+fn project_name(p: &std::path::Path) -> String {
+    p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Sin título".into())
 }
 
 fn autosave_path() -> Option<PathBuf> {

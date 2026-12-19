@@ -58,6 +58,9 @@ impl Paper {
         matches!(self, Paper::Night | Paper::Slate)
     }
     /// Color base de las líneas/puntos del patrón (se le aplica transparencia).
+    pub fn pattern_ink(self) -> Color32 {
+        self.ink()
+    }
     fn ink(self) -> Color32 {
         match self {
             Paper::Cream => Color32::from_rgb(150, 140, 120),

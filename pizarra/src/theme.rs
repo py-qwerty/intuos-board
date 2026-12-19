@@ -16,9 +16,9 @@ pub struct Glass {
 impl Glass {
     pub fn frame(self) -> Frame {
         let (fill, border) = if self.dark {
-            (Color32::from_rgba_unmultiplied(44, 47, 56, 205), Color32::from_rgba_unmultiplied(255, 255, 255, 28))
+            (Color32::from_rgba_unmultiplied(40, 43, 51, 244), Color32::from_rgba_unmultiplied(255, 255, 255, 28))
         } else {
-            (Color32::from_rgba_unmultiplied(255, 255, 255, 200), Color32::from_rgba_unmultiplied(0, 0, 0, 20))
+            (Color32::from_rgba_unmultiplied(252, 252, 253, 244), Color32::from_rgba_unmultiplied(0, 0, 0, 20))
         };
         Frame::new()
             .fill(fill)
@@ -93,6 +93,7 @@ pub enum Icon {
     Plus,
     Minus,
     Fit,
+    Folder,
 }
 
 impl Icon {
@@ -157,6 +158,11 @@ impl Icon {
             }
             Icon::Minus => {
                 p.line_segment([at(0.2, 0.5), at(0.8, 0.5)], s);
+            }
+            Icon::Folder => {
+                let body = Rect::from_min_max(at(0.08, 0.3), at(0.92, 0.85));
+                p.add(Shape::convex_polygon(vec![at(0.08, 0.3), at(0.08, 0.18), at(0.4, 0.18), at(0.48, 0.3)], c, Stroke::NONE));
+                p.rect_stroke(body, 2.0, s, egui::StrokeKind::Middle);
             }
             Icon::Fit => {
                 for (x, y, dx, dy) in [(0.1, 0.1, 1.0, 1.0), (0.9, 0.1, -1.0, 1.0), (0.1, 0.9, 1.0, -1.0), (0.9, 0.9, -1.0, -1.0)] {

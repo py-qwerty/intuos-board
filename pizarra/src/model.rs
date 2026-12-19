@@ -5,8 +5,50 @@ use crate::background::Background;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// Tamaño de un A4 en unidades del mundo (1 unidad = 1 px a 96 ppp, zoom 100 %).
+pub const A4_W: f32 = 793.7;
+pub const A4_H: f32 = 1122.5;
+/// Separación entre páginas.
+pub const PAGE_GAP: f32 = 56.0;
+
+/// Formato del documento: lienzo infinito o páginas A4 apiladas en vertical.
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub enum Layout {
+    #[default]
+    Infinite,
+    A4 { pages: u32, landscape: bool },
+}
+
+impl Layout {
+    pub fn is_pages(self) -> bool {
+        matches!(self, Layout::A4 { .. })
+    }
+    pub fn page_size(self) -> eframe::egui::Vec2 {
+        match self {
+            Layout::A4 { landscape: true, .. } => eframe::egui::vec2(A4_H, A4_W),
+            _ => eframe::egui::vec2(A4_W, A4_H),
+        }
+    }
+    /// Rectángulos de las páginas en coordenadas del mundo (vacío si es infinito).
+    pub fn pages(self) -> Vec<eframe::egui::Rect> {
+        let Layout::A4 { pages, .. } = self else { return Vec::new() };
+        let size = self.page_size();
+        (0..pages.max(1))
+            .map(|i| eframe::egui::Rect::from_min_size(eframe::egui::pos2(0.0, i as f32 * (size.y + PAGE_GAP)), size))
+            .collect()
+    }
+    /// Cuántas páginas hacen falta para que quepa hasta la altura `bottom`.
+    pub fn pages_for(self, bottom: f32) -> u32 {
+        let h = self.page_size().y + PAGE_GAP;
+        ((bottom.max(0.0) + PAGE_GAP) / h).ceil().max(1.0) as u32
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Doc {
+    /// Va primero en el JSON para poder leerlo sin cargar todo el archivo.
+    #[serde(default)]
+    pub layout: Layout,
     pub items: Vec<Item>,
     #[serde(default)]
     pub next_id: u64,
@@ -18,6 +60,28 @@ impl Doc {
     pub fn new_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// Caja que envuelve todo el contenido (mundo), o `None` si está vacío.
+    pub fn content_bounds(&self) -> Option<eframe::egui::Rect> {
+        use eframe::egui::{pos2, vec2, Rect};
+        let mut b = Rect::NOTHING;
+        for it in &self.items {
+            let r = match it {
+                Item::Stroke(s) => {
+                    let k = s.bounds();
+                    Rect::from_min_max(pos2(k[0], k[1]), pos2(k[2], k[3]))
+                }
+                Item::Text(t) => {
+                    let lines = t.text.lines().count().max(1) as f32;
+                    let cols = t.text.lines().map(|l| l.chars().count()).max().unwrap_or(1).max(1) as f32;
+                    Rect::from_min_size(pos2(t.pos[0], t.pos[1]), vec2(t.size * cols * 0.55, t.size * 1.3 * lines))
+                }
+                Item::Image(im) => Rect::from_min_size(pos2(im.pos[0], im.pos[1]), vec2(im.size[0], im.size[1])),
+            };
+            b = b.union(r);
+        }
+        b.is_positive().then_some(b)
     }
 }
 
