@@ -6,6 +6,7 @@ mod app;
 mod background;
 mod ink;
 mod gestures;
+mod iconpacks;
 mod icons;
 mod model;
 mod nodes;
