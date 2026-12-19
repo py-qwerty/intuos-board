@@ -139,7 +139,29 @@ struct Session {
     swipe_acc: egui::Vec2,
     spread0: Option<f32>,
     pinched: bool,
+    /// Con «mover y zoom por separado»: qué hace este gesto de dos o más dedos
+    /// (se decide al principio y no cambia hasta levantar los dedos).
+    lock: Option<Lock>,
+    /// Mientras no se ha decidido: dedos que se están midiendo, recorrido del
+    /// centro y cambio de separación acumulados desde que se apoyaron.
+    lock_keys: Vec<u8>,
+    lock_pan: egui::Vec2,
+    lock_log_zoom: f32,
 }
+
+/// Lo que hace un gesto de dos dedos cuando mover y zoom van por separado.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Lock {
+    Pan,
+    Zoom,
+}
+
+/// Recorrido del centro de los dedos (fracción del ancho de la tableta, unos
+/// 3 mm) a partir del cual el gesto se decide como «mover».
+const LOCK_PAN: f32 = 0.02;
+/// Cambio de separación entre los dedos (un 8 %, en logaritmo) a partir del
+/// cual el gesto se decide como «zoom».
+const LOCK_ZOOM: f32 = 0.08;
 
 /// Lo que la interfaz debe hacer con el lienzo.
 #[derive(Default)]
@@ -194,6 +216,9 @@ pub struct TouchPad {
     pub fingers: usize,
     /// Píxeles de pantalla por recorrido completo de la tableta.
     pub sensitivity: f32,
+    /// Mover y zoom por separado: cada gesto de dos dedos hace una cosa u
+    /// otra (si no, las dos a la vez, como antes).
+    pub separate_pan_zoom: bool,
 }
 
 impl TouchPad {
@@ -203,7 +228,7 @@ impl TouchPad {
         let st = status.clone();
         thread::spawn(move || reader_loop(tx, st, ctx));
         Self { rx, status, prev: BTreeMap::new(), session: Session::default(), tracks: BTreeMap::new(), tap_slots: Default::default(), tap_broken: false, multi_enabled: false, palms: Default::default(),
-            big_streak: BTreeMap::new(), palm: PalmFilter::default(), palm_count: 0, last_active: Vec::new(), debug: Vec::new(), unknown: Default::default(), packets: 0, buttons: 0, mode: "—", swipe_step: 0.12, last_raw: Vec::new(), capture: None, fingers: 0, sensitivity: 2400.0 }
+            big_streak: BTreeMap::new(), palm: PalmFilter::default(), palm_count: 0, last_active: Vec::new(), debug: Vec::new(), unknown: Default::default(), packets: 0, buttons: 0, mode: "—", swipe_step: 0.12, last_raw: Vec::new(), capture: None, fingers: 0, sensitivity: 2400.0, separate_pan_zoom: true }
     }
 
     pub fn status(&self) -> u8 {
@@ -371,16 +396,51 @@ impl TouchPad {
             let pt = |c: &Contact| egui::vec2(c.x, c.y / TOUCH_ASPECT);
             let c0 = active.iter().fold(egui::Vec2::ZERO, |a, k| a + pt(&self.prev[k])) / n;
             let c1 = active.iter().fold(egui::Vec2::ZERO, |a, k| a + pt(&now[k])) / n;
-            g.pan += (c1 - c0) * self.sensitivity;
             g.center = Some((c1.x, c1.y * TOUCH_ASPECT));
             let s0 = active.iter().map(|k| (pt(&self.prev[k]) - c0).length()).sum::<f32>() / n;
             let s1 = active.iter().map(|k| (pt(&now[k]) - c1).length()).sum::<f32>() / n;
-            if s0 > 0.01 && s1 > 0.01 {
-                let ratio = s1 / s0;
-                // Ignorar microvariaciones para que desplazar no haga zoom.
+            let ratio = if s0 > 0.01 && s1 > 0.01 { s1 / s0 } else { 1.0 };
+            let zoom_center = Some((c1.x, c1.y * TOUCH_ASPECT));
+            if !self.separate_pan_zoom {
+                // Las dos cosas a la vez (ignorando microvariaciones).
+                g.pan += (c1 - c0) * self.sensitivity;
                 if (ratio - 1.0).abs() > 0.004 {
                     g.zoom *= ratio;
-                    g.zoom_center = Some((c1.x, c1.y * TOUCH_ASPECT));
+                    g.zoom_center = zoom_center;
+                }
+                return;
+            }
+            // Por separado: al principio del gesto se mira qué pasa antes, que
+            // el centro de los dedos recorra ~3 mm (mover) o que su separación
+            // cambie un 8 % (zoom). Hasta entonces no se mueve nada; luego, el
+            // gesto hace solo eso hasta levantar los dedos.
+            let s = &mut self.session;
+            match s.lock {
+                Some(Lock::Pan) => g.pan += (c1 - c0) * self.sensitivity,
+                Some(Lock::Zoom) => {
+                    if (ratio - 1.0).abs() > 0.002 {
+                        g.zoom *= ratio;
+                        g.zoom_center = zoom_center;
+                    }
+                }
+                None => {
+                    if s.lock_keys != active {
+                        // Entra o sale un dedo: se vuelve a medir desde aquí.
+                        s.lock_keys = active.clone();
+                        s.lock_pan = egui::Vec2::ZERO;
+                        s.lock_log_zoom = 0.0;
+                        return;
+                    }
+                    s.lock_pan += c1 - c0;
+                    s.lock_log_zoom += ratio.ln();
+                    if s.lock_log_zoom.abs() > LOCK_ZOOM {
+                        s.lock = Some(Lock::Zoom);
+                        g.zoom *= s.lock_log_zoom.exp();
+                        g.zoom_center = zoom_center;
+                    } else if s.lock_pan.length() > LOCK_PAN {
+                        s.lock = Some(Lock::Pan);
+                        g.pan += s.lock_pan * self.sensitivity;
+                    }
                 }
             }
         }
@@ -609,6 +669,7 @@ mod tests {
             last_raw: Vec::new(), capture: None,
             fingers: 0,
             sensitivity: 2400.0,
+            separate_pan_zoom: true,
         };
         (p, tx)
     }
@@ -653,6 +714,55 @@ mod tests {
         let g = p.poll(false);
         assert_eq!(g.pan, egui::Vec2::ZERO);
         assert_eq!(g.events, vec![TouchEvent::Swipe(4, Dir::Left), TouchEvent::Swipe(4, Dir::Left)]);
+    }
+
+    /// Deslizar con dos dedos que, sin querer, se abren un poco al moverse:
+    /// con mover y zoom por separado, solo se mueve el lienzo.
+    #[test]
+    fn two_finger_slide_does_not_zoom() {
+        let (mut p, tx) = pad();
+        let t = Instant::now();
+        for i in 0..=20 {
+            let x = 0.3 + i as f32 * 0.015;
+            let gap = 0.06 + i as f32 * 0.0015; // se separan un 50 % en todo el recorrido
+            let pts = [(x, 0.5 - gap), (x + 0.02, 0.5 + gap)];
+            tx.send(frame(&pts, t + Duration::from_millis(i * 8))).unwrap();
+        }
+        let g = p.poll(false);
+        assert_eq!(g.zoom, 1.0, "no hace zoom");
+        assert!(g.pan.x > 300.0, "se mueve: {:?}", g.pan);
+    }
+
+    /// Pellizcar: solo zoom, el lienzo no se desplaza aunque el centro de
+    /// los dedos se mueva un poco.
+    #[test]
+    fn pinch_does_not_pan() {
+        let (mut p, tx) = pad();
+        let t = Instant::now();
+        for i in 0..=15 {
+            let r = 0.05 + i as f32 * 0.01;
+            let cx = 0.5 + i as f32 * 0.001; // el centro se desvía un poco
+            let pts = [(cx - r, 0.5), (cx + r, 0.5)];
+            tx.send(frame(&pts, t + Duration::from_millis(i * 8))).unwrap();
+        }
+        let g = p.poll(false);
+        assert!(g.zoom > 2.0, "zoom = {}", g.zoom);
+        assert_eq!(g.pan, egui::Vec2::ZERO);
+    }
+
+    /// Sin la opción, como antes: mover y zoom a la vez.
+    #[test]
+    fn combined_mode_pans_and_zooms_together() {
+        let (mut p, tx) = pad();
+        p.separate_pan_zoom = false;
+        let t = Instant::now();
+        for i in 0..=15 {
+            let r = 0.05 + i as f32 * 0.01;
+            let cx = 0.3 + i as f32 * 0.004;
+            tx.send(frame(&[(cx - r, 0.5), (cx + r, 0.5)], t + Duration::from_millis(i * 8))).unwrap();
+        }
+        let g = p.poll(false);
+        assert!(g.zoom > 2.0 && g.pan.x > 50.0, "{} {:?}", g.zoom, g.pan);
     }
 
     #[test]
@@ -815,6 +925,8 @@ mod replay {
             last_raw: Vec::new(), capture: None,
             fingers: 0,
             sensitivity: 2400.0,
+            // SEPARAR=0 reproduce el modo antiguo (mover y zoom a la vez).
+            separate_pan_zoom: std::env::var("SEPARAR").map_or(true, |v| v != "0"),
         };
         let t0 = Instant::now();
         let mut contacts = BTreeMap::new();

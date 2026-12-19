@@ -880,6 +880,8 @@ impl Pizarra {
                     ui.add(egui::Slider::new(&mut self.ink.pressure_threshold, 0.0..=0.3).text("umbral de presión"))
                         .on_hover_text("Presión mínima para que cuente; súbelo si al rozar ya pinta.");
                     ui.add(egui::Slider::new(&mut self.ink.touch_sensitivity, 500.0..=8000.0).logarithmic(true).text("velocidad del táctil"));
+                    ui.checkbox(&mut self.ink.separate_pan_zoom, "Mover y zoom por separado (dos dedos)")
+                        .on_hover_text("Al empezar el gesto se decide: si los dedos se desplazan, solo mueve; si se abren o cierran, solo hace zoom. Así deslizar no hace zoom sin querer. Desmárcalo para hacer las dos cosas a la vez.");
                     ui.checkbox(&mut self.ink.zoom_to_screen_center, "Zoom hacia el centro de la pantalla (si no, hacia los dedos)");
                     ui.checkbox(&mut self.ink.show_touch_cross, "Marcar con una cruz el centro del zoom");
                     ui.add(egui::Slider::new(&mut self.ink.inertia, 0.0..=1.0).text("inercia al soltar"))
@@ -1751,6 +1753,7 @@ impl Pizarra {
 
         // --- Táctil de la tableta: los mismos gestos
         self.touch.sensitivity = self.ink.touch_sensitivity;
+        self.touch.separate_pan_zoom = self.ink.separate_pan_zoom;
         // El lápiz manda: con el lápiz cerca, dibujando, o hasta 0,4 s después
         // de alejarlo, los dedos (o la palma apoyada) no mueven el lienzo.
         // El lápiz manda sobre el táctil mientras su puntero esté dentro de la

@@ -122,6 +122,8 @@ pub struct InkSettings {
     pub palm_size: u8,
     /// El zoom con los dedos se hace hacia el centro de la pantalla (si no, hacia los dedos).
     pub zoom_to_screen_center: bool,
+    /// Con dos dedos, mover y zoom por separado: cada gesto hace una sola cosa.
+    pub separate_pan_zoom: bool,
     /// Marca con una cruz el punto hacia el que se hace el zoom mientras se usa el táctil.
     pub show_touch_cross: bool,
     /// Inercia al soltar los dedos (0 = se para en seco; 1 = desliza mucho).
@@ -167,6 +169,7 @@ impl Default for InkSettings {
             keep_aspect: true,
             pressure_threshold: 0.02,
             touch_sensitivity: 2400.0,
+            separate_pan_zoom: true,
             palm_rejection: true,
             palm_side: crate::touch::PalmSide::Right,
             palm_margin: 0.08,
