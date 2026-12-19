@@ -1,0 +1,1196 @@
+//! Interfaz y lógica de la pizarra.
+
+use crate::background::{self, Background, Paper, Pattern};
+use crate::model::*;
+use crate::theme::{self, ACCENT, Glass, Icon};
+use crate::touch::{self, TouchPad};
+use eframe::egui::{
+    self, Align2, Color32, CursorIcon, Event, FontId, Key, PointerButton, Pos2, Rect, Sense,
+    Stroke as EStroke, TextureHandle, Vec2, pos2, vec2,
+};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const PALETTE: [Color32; 7] = [
+    Color32::from_rgb(28, 28, 30),
+    Color32::from_rgb(10, 132, 255),
+    Color32::from_rgb(255, 69, 58),
+    Color32::from_rgb(48, 209, 88),
+    Color32::from_rgb(255, 159, 10),
+    Color32::from_rgb(191, 90, 242),
+    Color32::from_rgb(250, 250, 250),
+];
+/// Grosores del lápiz y tamaños de texto que ofrece la barra.
+const WIDTHS: [f32; 4] = [1.5, 3.0, 6.0, 12.0];
+const TEXT_SIZES: [f32; 4] = [18.0, 28.0, 44.0, 72.0];
+const AUTOSAVE_SECS: f64 = 5.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Pen,
+    Highlighter,
+    Eraser,
+    Text,
+    Select,
+}
+
+impl Tool {
+    const ALL: [Tool; 5] = [Tool::Pen, Tool::Highlighter, Tool::Eraser, Tool::Text, Tool::Select];
+    fn icon(self) -> Icon {
+        match self {
+            Tool::Pen => Icon::Pen,
+            Tool::Highlighter => Icon::Highlighter,
+            Tool::Eraser => Icon::Eraser,
+            Tool::Text => Icon::Text,
+            Tool::Select => Icon::Select,
+        }
+    }
+    fn tip(self) -> &'static str {
+        match self {
+            Tool::Pen => "Lápiz  (P)",
+            Tool::Highlighter => "Rotulador  (R)",
+            Tool::Eraser => "Goma  (E)",
+            Tool::Text => "Texto  (T)",
+            Tool::Select => "Mover y redimensionar  (V)",
+        }
+    }
+    fn key(self) -> Key {
+        match self {
+            Tool::Pen => Key::P,
+            Tool::Highlighter => Key::R,
+            Tool::Eraser => Key::E,
+            Tool::Text => Key::T,
+            Tool::Select => Key::V,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Popup {
+    None,
+    Background,
+    Menu,
+}
+
+/// Qué se está arrastrando con la herramienta Mover.
+enum DragOp {
+    Move(usize),
+    Resize(usize),
+}
+
+pub struct Pizarra {
+    doc: Doc,
+    undo: Vec<Doc>,
+    redo: Vec<Doc>,
+
+    tool: Tool,
+    color: Color32,
+    width: f32,
+    text_size: f32,
+
+    // Vista: pantalla = origen_lienzo + offset + mundo * zoom
+    offset: Vec2,
+    zoom: f32,
+    canvas_rect: Rect,
+
+    current: Option<Stroke>,
+    last_input: Option<(Pos2, f64)>,
+    erase_snapshot: Option<Doc>,
+    editing_text: Option<usize>,
+    focus_text: bool,
+    selected: Option<usize>,
+    drag: Option<DragOp>,
+
+    popup: Popup,
+    touch: TouchPad,
+    show_touch_debug: bool,
+
+    textures: HashMap<u64, TextureHandle>,
+    file: Option<PathBuf>,
+    dirty: bool,
+    last_autosave: f64,
+    status: Option<(String, f64)>,
+}
+
+impl Pizarra {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut app = Self {
+            doc: Doc::default(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            tool: Tool::Pen,
+            color: PALETTE[0],
+            width: WIDTHS[1],
+            text_size: TEXT_SIZES[1],
+            offset: Vec2::ZERO,
+            zoom: 1.0,
+            canvas_rect: Rect::NOTHING,
+            current: None,
+            last_input: None,
+            erase_snapshot: None,
+            editing_text: None,
+            focus_text: false,
+            selected: None,
+            drag: None,
+            popup: Popup::None,
+            touch: TouchPad::start(cc.egui_ctx.clone()),
+            show_touch_debug: false,
+            textures: HashMap::new(),
+            file: None,
+            dirty: false,
+            last_autosave: 0.0,
+            status: None,
+        };
+        if let Some(doc) = autosave_path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice::<Doc>(&b).ok())
+        {
+            app.doc = doc;
+            if app.doc.background.paper.is_dark() {
+                app.color = PALETTE[6];
+            }
+            app.flash("Recuperado tu último trabajo", 0.0);
+        }
+        app.apply_visuals(&cc.egui_ctx);
+        app
+    }
+
+    fn glass(&self) -> Glass {
+        Glass { dark: self.doc.background.paper.is_dark() }
+    }
+
+    fn apply_visuals(&self, ctx: &egui::Context) {
+        let dark = self.doc.background.paper.is_dark();
+        let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+        v.selection.bg_fill = ACCENT.linear_multiply(0.35);
+        v.window_corner_radius = egui::CornerRadius::same(14);
+        ctx.set_visuals(v);
+    }
+
+    // ---------------------------------------------------------------- utilidades
+
+    fn to_screen(&self, origin: Pos2, p: Pos2) -> Pos2 {
+        origin + self.offset + p.to_vec2() * self.zoom
+    }
+    fn to_world(&self, origin: Pos2, s: Pos2) -> Pos2 {
+        ((s - origin - self.offset) / self.zoom).to_pos2()
+    }
+
+    /// Zoom manteniendo fijo el punto de pantalla `anchor`.
+    fn zoom_at(&mut self, anchor: Pos2, factor: f32) {
+        let origin = self.canvas_rect.min;
+        let world = self.to_world(origin, anchor);
+        self.zoom = (self.zoom * factor).clamp(0.05, 12.0);
+        self.offset = anchor - origin - world.to_vec2() * self.zoom;
+    }
+
+    fn checkpoint(&mut self) {
+        self.undo.push(self.doc.clone());
+        if self.undo.len() > 200 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.dirty = true;
+    }
+
+    fn undo(&mut self) {
+        if let Some(prev) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.doc, prev));
+            self.after_doc_swap();
+        }
+    }
+    fn redo(&mut self) {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.doc, next));
+            self.after_doc_swap();
+        }
+    }
+    fn after_doc_swap(&mut self) {
+        self.selected = None;
+        self.editing_text = None;
+        self.drag = None;
+        self.dirty = true;
+    }
+
+    fn flash(&mut self, msg: impl Into<String>, now: f64) {
+        self.status = Some((msg.into(), now));
+    }
+
+    fn set_background(&mut self, ctx: &egui::Context, bg: Background) {
+        let was_dark = self.doc.background.paper.is_dark();
+        self.doc.background = bg;
+        let dark = bg.paper.is_dark();
+        // Que la tinta por defecto se vea sobre el nuevo papel.
+        if dark && !was_dark && self.color == PALETTE[0] {
+            self.color = PALETTE[6];
+        } else if !dark && was_dark && self.color == PALETTE[6] {
+            self.color = PALETTE[0];
+        }
+        self.dirty = true;
+        self.apply_visuals(ctx);
+    }
+
+    // ---------------------------------------------------------------- imágenes
+
+    /// Añade una imagen (bytes de un archivo) centrada en `at` (mundo).
+    fn add_image_bytes(&mut self, bytes: Vec<u8>, at: Pos2, view_world_w: f32) -> bool {
+        let Ok(img) = image::load_from_memory(&bytes) else { return false };
+        let (w, h) = (img.width() as f32, img.height() as f32);
+        self.add_image(Arc::new(bytes), w, h, at, view_world_w);
+        true
+    }
+
+    fn add_color_image(&mut self, img: &egui::ColorImage, at: Pos2, view_world_w: f32) {
+        let [w, h] = img.resolution();
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for c in img.pixels() {
+            rgba.extend_from_slice(&c.to_srgba_unmultiplied());
+        }
+        let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, rgba) else { return };
+        let mut png = Vec::new();
+        if buf.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).is_ok() {
+            self.add_image(Arc::new(png), w as f32, h as f32, at, view_world_w);
+        }
+    }
+
+    fn add_image(&mut self, data: Arc<Vec<u8>>, w: f32, h: f32, at: Pos2, view_world_w: f32) {
+        // Tamaño inicial: el real en pantalla, pero como mucho el 60 % del ancho visible.
+        let mut size = vec2(w, h) / self.zoom;
+        let max_w = view_world_w * 0.6;
+        if size.x > max_w {
+            size *= max_w / size.x;
+        }
+        self.checkpoint();
+        let id = self.doc.new_id();
+        self.doc.items.push(Item::Image(ImageItem {
+            id,
+            pos: [at.x - size.x / 2.0, at.y - size.y / 2.0],
+            size: [size.x, size.y],
+            data,
+        }));
+        self.selected = Some(self.doc.items.len() - 1);
+        self.tool = Tool::Select;
+    }
+
+    fn texture(&mut self, ctx: &egui::Context, img: &ImageItem) -> Option<TextureHandle> {
+        if let Some(t) = self.textures.get(&img.id) {
+            return Some(t.clone());
+        }
+        let decoded = image::load_from_memory(&img.data).ok()?.to_rgba8();
+        let ci = egui::ColorImage::from_rgba_unmultiplied(
+            [decoded.width() as usize, decoded.height() as usize],
+            decoded.as_raw(),
+        );
+        let t = ctx.load_texture(format!("img-{}", img.id), ci, egui::TextureOptions::LINEAR);
+        self.textures.insert(img.id, t.clone());
+        Some(t)
+    }
+
+    fn insert_image_dialog(&mut self, now: f64, center: Pos2, view_w: f32) {
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("Imágenes", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
+            .pick_file()
+        {
+            let ok = std::fs::read(&p).is_ok_and(|b| self.add_image_bytes(b, center, view_w));
+            if !ok {
+                self.flash("No se pudo leer la imagen", now);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- archivos
+
+    fn save(&mut self, save_as: bool, now: f64) {
+        let path = match (&self.file, save_as) {
+            (Some(p), false) => Some(p.clone()),
+            _ => rfd::FileDialog::new()
+                .add_filter("Pizarra", &["pizarra"])
+                .set_file_name("pizarra.pizarra")
+                .save_file(),
+        };
+        let Some(path) = path else { return };
+        let res = serde_json::to_vec(&self.doc)
+            .map_err(|e| e.to_string())
+            .and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()));
+        match res {
+            Ok(()) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.flash(format!("Guardado · {name}"), now);
+                self.file = Some(path);
+            }
+            Err(e) => self.flash(format!("No se pudo guardar: {e}"), now),
+        }
+    }
+
+    fn open(&mut self, ctx: &egui::Context, path: Option<PathBuf>, now: f64) {
+        let path = path.or_else(|| rfd::FileDialog::new().add_filter("Pizarra", &["pizarra"]).pick_file());
+        let Some(path) = path else { return };
+        let res = std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| serde_json::from_slice::<Doc>(&b).map_err(|e| e.to_string()));
+        match res {
+            Ok(doc) => {
+                self.checkpoint();
+                let bg = doc.background;
+                self.doc = doc;
+                self.set_background(ctx, bg);
+                self.textures.clear();
+                self.after_doc_swap();
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.flash(format!("Abierto · {name}"), now);
+                self.file = Some(path);
+            }
+            Err(e) => self.flash(format!("No se pudo abrir: {e}"), now),
+        }
+    }
+
+    fn autosave(&mut self, now: f64) {
+        if !self.dirty || now - self.last_autosave < AUTOSAVE_SECS {
+            return;
+        }
+        self.last_autosave = now;
+        if let Some(p) = autosave_path() {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Ok(b) = serde_json::to_vec(&self.doc) {
+                if std::fs::write(&p, b).is_ok() {
+                    self.dirty = false;
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- paneles de cristal
+
+    fn floating_ui(&mut self, ctx: &egui::Context, now: f64, center: Pos2, view_w: f32) {
+        let g = self.glass();
+
+        // Barra de herramientas (arriba, centrada)
+        egui::Area::new(egui::Id::unique("toolbar"))
+            .anchor(Align2::CENTER_TOP, vec2(0.0, 12.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                g.frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for t in Tool::ALL {
+                            if g.icon_button(ui, self.tool == t, t.tip(), t.icon()).clicked() {
+                                self.set_tool(t);
+                            }
+                        }
+                        g.separator(ui);
+                        for c in PALETTE {
+                            if theme::swatch(ui, c, self.color == c, g.dark).clicked() {
+                                self.color = c;
+                                self.recolor_selection();
+                            }
+                        }
+                        ui.add_space(2.0);
+                        if ui.color_edit_button_srgba(&mut self.color).on_hover_text("Otro color").changed() {
+                            self.recolor_selection();
+                        }
+                        g.separator(ui);
+                        let text_mode = self.tool == Tool::Text;
+                        for (k, (&w, &ts)) in WIDTHS.iter().zip(TEXT_SIZES.iter()).enumerate() {
+                            let sel = if text_mode { self.text_size == ts } else { self.width == w };
+                            let tip = if text_mode { format!("Texto {ts:.0} pt") } else { format!("Grosor {w}") };
+                            if theme::width_dot(ui, 2.0 + k as f32 * 1.6, sel, g).on_hover_text(tip).clicked() {
+                                if text_mode { self.text_size = ts } else { self.width = w }
+                            }
+                        }
+                    });
+                });
+            });
+
+        // Acciones (arriba a la derecha)
+        let actions = egui::Area::new(egui::Id::unique("actions"))
+            .anchor(Align2::RIGHT_TOP, vec2(-14.0, 12.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                g.frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if g.icon_button(ui, false, "Deshacer  (⌘Z)", Icon::Undo).clicked() {
+                            self.undo();
+                        }
+                        if g.icon_button(ui, false, "Rehacer  (⇧⌘Z)", Icon::Redo).clicked() {
+                            self.redo();
+                        }
+                        g.separator(ui);
+                        if g.icon_button(ui, false, "Insertar imagen (también ⌘V o arrastrar)", Icon::Image).clicked() {
+                            self.insert_image_dialog(now, center, view_w);
+                        }
+                        let bg_open = self.popup == Popup::Background;
+                        if g.icon_button(ui, bg_open, "Fondo", Icon::Background).clicked() {
+                            self.popup = if bg_open { Popup::None } else { Popup::Background };
+                        }
+                        let menu_open = self.popup == Popup::Menu;
+                        if g.icon_button(ui, menu_open, "Archivo y ajustes", Icon::Menu).clicked() {
+                            self.popup = if menu_open { Popup::None } else { Popup::Menu };
+                        }
+                    });
+                });
+            })
+            .response
+            .rect;
+
+        // Ventanitas desplegables bajo las acciones
+        let popup_pos = pos2(actions.max.x, actions.max.y + 8.0);
+        match self.popup {
+            Popup::Background => self.background_popup(ctx, popup_pos),
+            Popup::Menu => self.menu_popup(ctx, popup_pos, now, center, view_w),
+            Popup::None => {}
+        }
+
+        // Zoom (abajo a la derecha)
+        egui::Area::new(egui::Id::unique("zoom"))
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-14.0, -14.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                g.frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let c = self.canvas_rect.center();
+                        if g.icon_button(ui, false, "Alejar", Icon::Minus).clicked() {
+                            self.zoom_at(c, 1.0 / 1.25);
+                        }
+                        if g.text_button(ui, &format!("{:.0} %", self.zoom * 100.0)).on_hover_text("Volver al 100 %  (⌘0)").clicked() {
+                            self.zoom_at(c, 1.0 / self.zoom);
+                        }
+                        if g.icon_button(ui, false, "Acercar", Icon::Plus).clicked() {
+                            self.zoom_at(c, 1.25);
+                        }
+                        if g.icon_button(ui, false, "Ver todo", Icon::Fit).clicked() {
+                            self.fit_all();
+                        }
+                    });
+                });
+            });
+
+        // Estado (abajo a la izquierda)
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("status")));
+        let screen = ctx.content_rect();
+        let mut y = screen.max.y - 46.0;
+        let (txt, dot) = match self.touch.status() {
+            touch::STATUS_RECEIVING if self.touch.fingers > 0 => (format!("Táctil · {} dedo(s)", self.touch.fingers), Color32::from_rgb(48, 209, 88)),
+            touch::STATUS_RECEIVING | touch::STATUS_CONNECTED => ("Táctil de la tableta listo".to_owned(), Color32::from_rgb(48, 209, 88)),
+            _ => ("Tableta no conectada".to_owned(), Color32::from_gray(150)),
+        };
+        theme::chip(&painter, pos2(screen.min.x + 14.0, y), &txt, g, Some(dot));
+        if self.show_touch_debug {
+            let raw: String = self.touch.last_raw.iter().take(24).map(|b| format!("{b:02x} ")).collect();
+            y -= 40.0;
+            theme::chip(&painter, pos2(screen.min.x + 14.0, y), &format!("if1: {}", if raw.is_empty() { "—".into() } else { raw }), g, None);
+        }
+        if let Some((msg, t)) = &self.status {
+            if now - t < 3.5 {
+                theme::chip(&painter, pos2(screen.min.x + 14.0, y - 40.0), msg, g, None);
+            }
+        }
+    }
+
+    fn background_popup(&mut self, ctx: &egui::Context, top_right: Pos2) {
+        let g = self.glass();
+        let current = self.doc.background;
+        let mut chosen = None;
+        egui::Area::new(egui::Id::unique("bg-popup"))
+            .pivot(Align2::RIGHT_TOP)
+            .fixed_pos(top_right)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                g.frame().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                    ui.label(egui::RichText::new("Patrón").size(12.0).color(g.dim()));
+                    ui.horizontal(|ui| {
+                        for pat in Pattern::ALL {
+                            let bg = Background { pattern: pat, paper: current.paper };
+                            if tile(ui, bg, pat.name(), current.pattern == pat, g).clicked() {
+                                chosen = Some(bg);
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Papel").size(12.0).color(g.dim()));
+                    ui.horizontal(|ui| {
+                        for paper in Paper::ALL {
+                            let bg = Background { pattern: current.pattern, paper };
+                            if tile(ui, bg, paper.name(), current.paper == paper, g).clicked() {
+                                chosen = Some(bg);
+                            }
+                        }
+                    });
+                });
+            });
+        if let Some(bg) = chosen {
+            self.set_background(ctx, bg);
+        }
+    }
+
+    fn menu_popup(&mut self, ctx: &egui::Context, top_right: Pos2, now: f64, center: Pos2, view_w: f32) {
+        let g = self.glass();
+        egui::Area::new(egui::Id::unique("menu-popup"))
+            .pivot(Align2::RIGHT_TOP)
+            .fixed_pos(top_right)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                g.frame().inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                    ui.set_width(230.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let item = |ui: &mut egui::Ui, label: &str, shortcut: &str| {
+                        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+                        if r.hovered() {
+                            ui.painter().rect_filled(rect, 8.0, ACCENT.linear_multiply(0.18));
+                        }
+                        ui.painter().text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(13.5), g.fg());
+                        ui.painter().text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, shortcut, FontId::proportional(12.0), g.dim());
+                        r.clicked()
+                    };
+                    if item(ui, "Nuevo lienzo", "") {
+                        self.checkpoint();
+                        let bg = self.doc.background;
+                        self.doc = Doc { background: bg, ..Doc::default() };
+                        self.file = None;
+                        self.after_doc_swap();
+                        self.popup = Popup::None;
+                    }
+                    if item(ui, "Abrir…", "⌘O") {
+                        self.popup = Popup::None;
+                        self.open(ctx, None, now);
+                    }
+                    if item(ui, "Guardar", "⌘S") {
+                        self.popup = Popup::None;
+                        self.save(false, now);
+                    }
+                    if item(ui, "Guardar como…", "⇧⌘S") {
+                        self.popup = Popup::None;
+                        self.save(true, now);
+                    }
+                    if item(ui, "Insertar imagen…", "") {
+                        self.popup = Popup::None;
+                        self.insert_image_dialog(now, center, view_w);
+                    }
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.label(egui::RichText::new("Táctil de la tableta").size(12.0).color(g.dim()));
+                    ui.add(egui::Slider::new(&mut self.touch.sensitivity, 400.0..=5000.0).logarithmic(true).show_value(false).text("sensibilidad"));
+                    ui.checkbox(&mut self.show_touch_debug, "Ver paquetes táctiles");
+                });
+            });
+    }
+
+    fn fit_all(&mut self) {
+        let mut b = Rect::NOTHING;
+        for it in &self.doc.items {
+            let r = match it {
+                Item::Stroke(s) => {
+                    let k = s.bounds();
+                    Rect::from_min_max(pos2(k[0], k[1]), pos2(k[2], k[3]))
+                }
+                Item::Text(t) => Rect::from_min_size(pos2(t.pos[0], t.pos[1]), vec2(t.size * t.text.chars().count().max(1) as f32 * 0.55, t.size * 1.3)),
+                Item::Image(im) => Rect::from_min_size(pos2(im.pos[0], im.pos[1]), vec2(im.size[0], im.size[1])),
+            };
+            b = b.union(r);
+        }
+        let view = self.canvas_rect.shrink2(vec2(80.0, 90.0));
+        if !b.is_positive() || !view.is_positive() {
+            self.offset = Vec2::ZERO;
+            self.zoom = 1.0;
+            return;
+        }
+        self.zoom = (view.width() / b.width()).min(view.height() / b.height()).clamp(0.05, 4.0);
+        self.offset = view.center() - self.canvas_rect.min - b.center().to_vec2() * self.zoom;
+    }
+
+    fn set_tool(&mut self, t: Tool) {
+        self.finish_text_edit();
+        if t != Tool::Select {
+            self.selected = None;
+        }
+        self.tool = t;
+    }
+
+    fn recolor_selection(&mut self) {
+        let c = self.color.to_array();
+        if let Some(i) = self.selected.or(self.editing_text) {
+            if let Some(Item::Text(tb)) = self.doc.items.get(i) {
+                if tb.color != c {
+                    self.checkpoint();
+                    if let Some(Item::Text(tb)) = self.doc.items.get_mut(i) {
+                        tb.color = c;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_text_edit(&mut self) {
+        if let Some(i) = self.editing_text.take() {
+            if let Some(Item::Text(tb)) = self.doc.items.get(i) {
+                if tb.text.trim().is_empty() {
+                    self.doc.items.remove(i);
+                    self.selected = None;
+                }
+            }
+            self.dirty = true;
+        }
+    }
+
+    // ---------------------------------------------------------------- lienzo
+
+    fn item_screen_rect(&self, painter: &egui::Painter, origin: Pos2, item: &Item) -> Rect {
+        match item {
+            Item::Stroke(s) => {
+                let b = s.bounds();
+                Rect::from_two_pos(self.to_screen(origin, pos2(b[0], b[1])), self.to_screen(origin, pos2(b[2], b[3])))
+            }
+            Item::Text(t) => {
+                let galley = painter.layout_no_wrap(
+                    if t.text.is_empty() { " ".into() } else { t.text.clone() },
+                    FontId::proportional(t.size * self.zoom),
+                    Color32::BLACK,
+                );
+                Rect::from_min_size(self.to_screen(origin, pos2(t.pos[0], t.pos[1])), galley.size())
+            }
+            Item::Image(im) => Rect::from_min_size(
+                self.to_screen(origin, pos2(im.pos[0], im.pos[1])),
+                vec2(im.size[0], im.size[1]) * self.zoom,
+            ),
+        }
+    }
+
+    fn hit_test(&self, painter: &egui::Painter, origin: Pos2, p: Pos2) -> Option<usize> {
+        (0..self.doc.items.len()).rev().find(|&i| {
+            let item = &self.doc.items[i];
+            let r = self.item_screen_rect(painter, origin, item);
+            if !r.expand(4.0).contains(p) {
+                return false;
+            }
+            match item {
+                Item::Stroke(s) => {
+                    let w = self.to_world(origin, p);
+                    s.points.iter().any(|q| (pos2(q.x, q.y) - w).length() * self.zoom < q.w * self.zoom / 2.0 + 6.0)
+                }
+                _ => true,
+            }
+        })
+    }
+
+    fn resize_handle(&self, painter: &egui::Painter, origin: Pos2) -> Option<(usize, Rect)> {
+        let i = self.selected?;
+        match self.doc.items.get(i)? {
+            Item::Image(_) => {
+                let r = self.item_screen_rect(painter, origin, &self.doc.items[i]);
+                Some((i, Rect::from_center_size(r.max, vec2(14.0, 14.0))))
+            }
+            _ => None,
+        }
+    }
+
+    fn canvas(&mut self, ui: &mut egui::Ui, now: f64) {
+        let ctx = ui.ctx().clone();
+        let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        let rect = response.rect;
+        self.canvas_rect = rect;
+        let origin = rect.min;
+        let pointer = response.hover_pos().or(response.interact_pointer_pos());
+        let typing = self.editing_text.is_some();
+
+        if response.clicked() || response.drag_started() {
+            self.popup = Popup::None;
+        }
+
+        // --- Trackpad del Mac: dos dedos = mover, pellizcar (o ⌘/Ctrl + rueda) = zoom
+        if response.hovered() {
+            let (zoom_delta, scroll) = ctx.input(|i| (i.zoom_delta(), i.smooth_scroll_delta()));
+            if zoom_delta != 1.0 {
+                self.zoom_at(pointer.unwrap_or(rect.center()), zoom_delta);
+            } else if scroll != Vec2::ZERO {
+                self.offset += scroll;
+            }
+        }
+
+        // --- Táctil de la tableta: los mismos gestos
+        let g = self.touch.poll();
+        if g.pan != Vec2::ZERO {
+            self.offset += g.pan;
+        }
+        if g.zoom != 1.0 {
+            let anchor = g
+                .zoom_center
+                .map(|(x, y)| pos2(rect.min.x + x * rect.width(), rect.min.y + y * rect.height()))
+                .unwrap_or(rect.center());
+            self.zoom_at(anchor, g.zoom);
+        }
+
+        // --- Mover el lienzo con espacio, botón central o derecho
+        let space = !typing && ctx.input(|i| i.key_down(Key::Space));
+        let panning = response.dragged_by(PointerButton::Middle)
+            || response.dragged_by(PointerButton::Secondary)
+            || (space && response.dragged_by(PointerButton::Primary));
+        if panning {
+            self.offset += response.drag_delta();
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+        } else if space {
+            ctx.set_cursor_icon(CursorIcon::Grab);
+        }
+
+        // --- Herramientas
+        if !panning {
+            match self.tool {
+                Tool::Pen | Tool::Highlighter => self.input_draw(&response, origin, now),
+                Tool::Eraser => self.input_erase(&response, origin),
+                Tool::Text => self.input_text(&response, &painter, origin),
+                Tool::Select => self.input_select(&response, &painter, origin),
+            }
+            match self.tool {
+                Tool::Pen | Tool::Highlighter if response.hovered() => ctx.set_cursor_icon(CursorIcon::Crosshair),
+                Tool::Text if response.hovered() => ctx.set_cursor_icon(CursorIcon::Text),
+                _ => {}
+            }
+        }
+
+        // --- Dibujo
+        background::paint(&painter, rect, origin, self.offset, self.zoom, self.doc.background);
+        let items = std::mem::take(&mut self.doc.items);
+        for (i, item) in items.iter().enumerate() {
+            if Some(i) == self.editing_text {
+                continue;
+            }
+            self.paint_item(&ctx, &painter, origin, item);
+        }
+        self.doc.items = items;
+        if let Some(s) = &self.current {
+            self.paint_stroke(&painter, origin, s);
+        }
+
+        // Selección
+        if let Some(i) = self.selected {
+            if let Some(item) = self.doc.items.get(i) {
+                let r = self.item_screen_rect(&painter, origin, item).expand(5.0);
+                painter.rect_stroke(r, 6.0, EStroke::new(1.5, ACCENT), egui::StrokeKind::Outside);
+                if let Some((_, h)) = self.resize_handle(&painter, origin) {
+                    painter.circle_filled(h.center(), 7.0, Color32::WHITE);
+                    painter.circle_stroke(h.center(), 7.0, EStroke::new(1.5, ACCENT));
+                }
+            }
+        }
+
+        // Cursor de la goma
+        if self.tool == Tool::Eraser {
+            if let Some(p) = pointer {
+                let c = if self.glass().dark { Color32::from_white_alpha(140) } else { Color32::from_black_alpha(110) };
+                painter.circle_stroke(p, self.eraser_radius(), EStroke::new(1.0, c));
+            }
+        }
+
+        // Pista inicial
+        if self.doc.items.is_empty() && self.current.is_none() {
+            let c = self.glass().dim();
+            painter.text(rect.center() - vec2(0.0, 14.0), Align2::CENTER_CENTER, "Lienzo infinito", FontId::proportional(22.0), c);
+            painter.text(
+                rect.center() + vec2(0.0, 16.0),
+                Align2::CENTER_CENTER,
+                "Dibuja con el lápiz · T para escribir · ⌘V pega imágenes · dos dedos para moverte · pellizca para el zoom",
+                FontId::proportional(13.5),
+                c,
+            );
+        }
+
+        // Editor de texto flotante
+        self.text_editor(&ctx, origin);
+    }
+
+    fn eraser_radius(&self) -> f32 {
+        (self.width * 2.5).max(8.0)
+    }
+
+    fn input_draw(&mut self, r: &egui::Response, origin: Pos2, now: f64) {
+        let Some(p) = r.interact_pointer_pos() else {
+            return;
+        };
+        let hl = self.tool == Tool::Highlighter;
+        let base = if hl { self.width * 5.0 } else { self.width } / self.zoom;
+
+        if r.drag_started_by(PointerButton::Primary) || (r.clicked() && self.current.is_none()) {
+            let w = self.to_world(origin, p);
+            let mut color = self.color;
+            if hl {
+                color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 90);
+            }
+            self.current = Some(Stroke {
+                points: vec![StrokePoint { x: w.x, y: w.y, w: base }],
+                color: color.to_array(),
+                highlighter: hl,
+            });
+            self.last_input = Some((p, now));
+        } else if r.dragged_by(PointerButton::Primary) {
+            if let (Some(s), Some((lp, lt))) = (&mut self.current, self.last_input) {
+                let dist = (p - lp).length();
+                if dist >= 1.0 {
+                    let w = ((p - origin - self.offset) / self.zoom).to_pos2();
+                    let width = if hl {
+                        base
+                    } else {
+                        // Sin presión real todavía: más rápido = más fino (como una pluma).
+                        let speed = dist / ((now - lt) as f32).max(0.004);
+                        let target = base * (1.35 - speed / 2500.0).clamp(0.45, 1.35);
+                        let prev = s.points.last().map(|q| q.w).unwrap_or(base);
+                        prev * 0.75 + target * 0.25
+                    };
+                    s.points.push(StrokePoint { x: w.x, y: w.y, w: width });
+                    self.last_input = Some((p, now));
+                }
+            }
+        }
+
+        if r.drag_stopped() || r.clicked() {
+            if let Some(s) = self.current.take() {
+                self.checkpoint();
+                self.doc.items.push(Item::Stroke(s));
+            }
+        }
+    }
+
+    fn input_erase(&mut self, r: &egui::Response, origin: Pos2) {
+        if r.drag_started_by(PointerButton::Primary) || r.clicked() {
+            self.erase_snapshot = Some(self.doc.clone());
+        }
+        if r.dragged_by(PointerButton::Primary) || r.clicked() {
+            if let Some(p) = r.interact_pointer_pos() {
+                let w = self.to_world(origin, p);
+                let rad = self.eraser_radius() / self.zoom;
+                self.doc.items.retain(|it| match it {
+                    Item::Stroke(s) => !s.points.iter().any(|q| (pos2(q.x, q.y) - w).length() < rad + q.w / 2.0),
+                    _ => true,
+                });
+            }
+        }
+        if r.drag_stopped() || r.clicked() {
+            if let Some(snap) = self.erase_snapshot.take() {
+                if snap.items.len() != self.doc.items.len() {
+                    self.undo.push(snap);
+                    self.redo.clear();
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn input_text(&mut self, r: &egui::Response, painter: &egui::Painter, origin: Pos2) {
+        if !r.clicked() {
+            return;
+        }
+        let Some(p) = r.interact_pointer_pos() else { return };
+        self.finish_text_edit();
+        if let Some(i) = self.hit_test(painter, origin, p).filter(|&i| matches!(self.doc.items[i], Item::Text(_))) {
+            self.checkpoint();
+            self.editing_text = Some(i);
+        } else {
+            let w = self.to_world(origin, p);
+            self.checkpoint();
+            self.doc.items.push(Item::Text(TextBox {
+                pos: [w.x, w.y - self.text_size / 2.0],
+                text: String::new(),
+                size: self.text_size,
+                color: self.color.to_array(),
+            }));
+            self.editing_text = Some(self.doc.items.len() - 1);
+        }
+        self.selected = self.editing_text;
+        self.focus_text = true;
+    }
+
+    fn input_select(&mut self, r: &egui::Response, painter: &egui::Painter, origin: Pos2) {
+        if r.double_clicked() {
+            if let Some(p) = r.interact_pointer_pos() {
+                if let Some(i) = self.hit_test(painter, origin, p) {
+                    if matches!(self.doc.items[i], Item::Text(_)) {
+                        self.checkpoint();
+                        self.editing_text = Some(i);
+                        self.focus_text = true;
+                        return;
+                    }
+                }
+            }
+        }
+        if r.clicked() {
+            self.finish_text_edit();
+            self.selected = r.interact_pointer_pos().and_then(|p| self.hit_test(painter, origin, p));
+        }
+        if r.drag_started_by(PointerButton::Primary) {
+            let Some(p) = r.interact_pointer_pos() else { return };
+            let p0 = p - r.drag_delta();
+            self.drag = match self.resize_handle(painter, origin) {
+                Some((i, h)) if h.expand(4.0).contains(p0) => Some(DragOp::Resize(i)),
+                _ => {
+                    self.selected = self.hit_test(painter, origin, p0);
+                    self.selected.map(DragOp::Move)
+                }
+            };
+            if self.drag.is_some() {
+                self.checkpoint();
+            }
+        }
+        if r.dragged_by(PointerButton::Primary) {
+            let d = r.drag_delta() / self.zoom;
+            match self.drag {
+                Some(DragOp::Move(i)) => match &mut self.doc.items[i] {
+                    Item::Stroke(s) => s.points.iter_mut().for_each(|q| {
+                        q.x += d.x;
+                        q.y += d.y;
+                    }),
+                    Item::Text(t) => {
+                        t.pos[0] += d.x;
+                        t.pos[1] += d.y;
+                    }
+                    Item::Image(im) => {
+                        im.pos[0] += d.x;
+                        im.pos[1] += d.y;
+                    }
+                },
+                Some(DragOp::Resize(i)) => {
+                    if let Item::Image(im) = &mut self.doc.items[i] {
+                        let aspect = im.size[1] / im.size[0];
+                        let nw = (im.size[0] + d.x).max(20.0 / self.zoom);
+                        im.size = [nw, nw * aspect];
+                    }
+                }
+                None => {}
+            }
+        }
+        if r.drag_stopped() {
+            self.drag = None;
+        }
+    }
+
+    fn text_editor(&mut self, ctx: &egui::Context, origin: Pos2) {
+        let Some(i) = self.editing_text else { return };
+        let Some(Item::Text(tb)) = self.doc.items.get(i) else {
+            self.editing_text = None;
+            return;
+        };
+        let pos = self.to_screen(origin, pos2(tb.pos[0], tb.pos[1]));
+        let font = FontId::proportional(tb.size * self.zoom);
+        let color = Color32::from_rgba_unmultiplied(tb.color[0], tb.color[1], tb.color[2], tb.color[3]);
+        let mut text = tb.text.clone();
+        let focus = std::mem::take(&mut self.focus_text);
+
+        let mut done = false;
+        egui::Area::new(egui::Id::unique("text-editor"))
+            .fixed_pos(pos)
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                let edit = egui::TextEdit::multiline(&mut text)
+                    .font(font)
+                    .text_color(color)
+                    .frame(egui::Frame::NONE)
+                    .desired_rows(1)
+                    .desired_width(1600.0_f32.min((ctx.content_rect().max.x - pos.x - 20.0).max(120.0)))
+                    .hint_text("Escribe…");
+                let out = ui.add(edit);
+                ui.painter().rect_stroke(out.rect.expand(4.0), 6.0, EStroke::new(1.0, ACCENT.linear_multiply(0.7)), egui::StrokeKind::Outside);
+                if focus {
+                    out.request_focus();
+                }
+                if out.lost_focus() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    done = true;
+                }
+            });
+
+        if let Some(Item::Text(tb)) = self.doc.items.get_mut(i) {
+            tb.text = text;
+        }
+        if done {
+            self.finish_text_edit();
+        }
+    }
+
+    fn paint_stroke(&self, painter: &egui::Painter, origin: Pos2, s: &Stroke) {
+        let color = Color32::from_rgba_unmultiplied(s.color[0], s.color[1], s.color[2], s.color[3]);
+        let pts: Vec<Pos2> = s.points.iter().map(|q| self.to_screen(origin, pos2(q.x, q.y))).collect();
+        if pts.len() == 1 {
+            painter.circle_filled(pts[0], (s.points[0].w * self.zoom / 2.0).max(0.6), color);
+            return;
+        }
+        if s.highlighter {
+            // Grosor constante: un solo trazo para que no se oscurezcan las uniones.
+            let w = s.points[0].w * self.zoom;
+            painter.add(egui::Shape::line(pts, EStroke::new(w, color)));
+            return;
+        }
+        for (k, win) in pts.windows(2).enumerate() {
+            let w = (s.points[k].w + s.points[k + 1].w) / 2.0 * self.zoom;
+            painter.line_segment([win[0], win[1]], EStroke::new(w.max(0.6), color));
+            painter.circle_filled(win[1], (s.points[k + 1].w * self.zoom / 2.0).max(0.3), color);
+        }
+        painter.circle_filled(pts[0], (s.points[0].w * self.zoom / 2.0).max(0.3), color);
+    }
+
+    fn paint_item(&mut self, ctx: &egui::Context, painter: &egui::Painter, origin: Pos2, item: &Item) {
+        match item {
+            Item::Stroke(s) => {
+                let r = self.item_screen_rect(painter, origin, item);
+                if r.intersects(painter.clip_rect()) {
+                    self.paint_stroke(painter, origin, s);
+                }
+            }
+            Item::Text(t) => {
+                painter.text(
+                    self.to_screen(origin, pos2(t.pos[0], t.pos[1])),
+                    Align2::LEFT_TOP,
+                    &t.text,
+                    FontId::proportional(t.size * self.zoom),
+                    Color32::from_rgba_unmultiplied(t.color[0], t.color[1], t.color[2], t.color[3]),
+                );
+            }
+            Item::Image(im) => {
+                let r = self.item_screen_rect(painter, origin, item);
+                if !r.intersects(painter.clip_rect()) {
+                    return;
+                }
+                match self.texture(ctx, im) {
+                    Some(t) => {
+                        // Sombra suave para que la imagen "flote" sobre el papel.
+                        painter.add(
+                            egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(30) }
+                                .as_shape(r, egui::CornerRadius::same(4)),
+                        );
+                        painter.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                    None => {
+                        painter.rect_filled(r, 4.0, Color32::from_gray(225));
+                        painter.text(r.center(), Align2::CENTER_CENTER, "imagen no válida", FontId::proportional(13.0), Color32::GRAY);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- teclado y portapapeles
+
+    fn handle_global_input(&mut self, ctx: &egui::Context, now: f64, view_center: Pos2, view_w: f32) {
+        let typing = self.editing_text.is_some();
+        let events = ctx.input(|i| i.events.clone());
+        for ev in &events {
+            match ev {
+                Event::PasteImage(img) => self.add_color_image(img, view_center, view_w),
+                Event::Paste(text) if !typing => {
+                    self.checkpoint();
+                    let size = self.text_size;
+                    self.doc.items.push(Item::Text(TextBox {
+                        pos: [view_center.x - 100.0, view_center.y],
+                        text: text.clone(),
+                        size,
+                        color: self.color.to_array(),
+                    }));
+                    self.selected = Some(self.doc.items.len() - 1);
+                    self.tool = Tool::Select;
+                }
+                _ => {}
+            }
+        }
+
+        // Archivos arrastrados a la ventana
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for f in dropped {
+            let path = f.path().to_path_buf();
+            if path.extension().is_some_and(|e| e == "pizarra") {
+                self.open(ctx, Some(path), now);
+            } else if let Ok(bytes) = f.bytes() {
+                if !self.add_image_bytes(bytes, view_center, view_w) {
+                    self.flash("Ese archivo no es una imagen", now);
+                }
+            }
+        }
+
+        let (cmd, shift) = ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
+        let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
+        if cmd && pressed(Key::S) {
+            self.save(shift, now);
+        }
+        if cmd && pressed(Key::O) {
+            self.open(ctx, None, now);
+        }
+        if cmd && pressed(Key::Num0) {
+            let c = self.canvas_rect.center();
+            self.zoom_at(c, 1.0 / self.zoom);
+        }
+        if typing {
+            return;
+        }
+        if cmd && pressed(Key::Z) {
+            if shift { self.redo() } else { self.undo() }
+        }
+        if !cmd {
+            for t in Tool::ALL {
+                if pressed(t.key()) {
+                    self.set_tool(t);
+                }
+            }
+            if pressed(Key::Delete) || pressed(Key::Backspace) {
+                if let Some(i) = self.selected.take() {
+                    self.checkpoint();
+                    self.doc.items.remove(i);
+                }
+            }
+            if pressed(Key::Escape) {
+                self.selected = None;
+                self.popup = Popup::None;
+            }
+        }
+    }
+}
+
+/// Tarjeta del selector de fondo: miniatura + nombre.
+fn tile(ui: &mut egui::Ui, bg: Background, name: &str, selected: bool, g: Glass) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(72.0, 70.0), Sense::click());
+    let thumb = Rect::from_min_size(rect.min, vec2(72.0, 50.0));
+    let p = ui.painter();
+    background::paint_preview(&p.with_clip_rect(thumb), thumb, bg);
+    let edge = if selected { EStroke::new(2.0, ACCENT) } else { EStroke::new(1.0, if g.dark { Color32::from_white_alpha(30) } else { Color32::from_black_alpha(25) }) };
+    p.rect_stroke(thumb, 8.0, edge, egui::StrokeKind::Inside);
+    if r.hovered() && !selected {
+        p.rect_stroke(thumb, 8.0, EStroke::new(1.5, ACCENT.linear_multiply(0.6)), egui::StrokeKind::Inside);
+    }
+    p.text(pos2(rect.center().x, rect.max.y - 8.0), Align2::CENTER_CENTER, name, FontId::proportional(11.5), if selected { ACCENT } else { g.fg() });
+    r
+}
+
+impl eframe::App for Pizarra {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let now = ctx.input(|i| i.time);
+        if let Some((_, t)) = &mut self.status {
+            if *t == 0.0 {
+                *t = now;
+            }
+        }
+
+        let screen = ctx.content_rect();
+        if !self.canvas_rect.is_positive() {
+            self.canvas_rect = screen;
+        }
+        let center = self.to_world(self.canvas_rect.min, screen.center());
+        let view_w = screen.width() / self.zoom;
+
+        self.handle_global_input(&ctx, now, center, view_w);
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas(ui, now));
+        self.floating_ui(&ctx, now, center, view_w);
+
+        self.autosave(now);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(AUTOSAVE_SECS));
+    }
+
+    fn on_exit(&mut self) {
+        self.last_autosave = f64::MIN;
+        self.dirty = true;
+        self.autosave(0.0);
+    }
+}
+
+fn autosave_path() -> Option<PathBuf> {
+    dirs::document_dir().map(|d| d.join("Pizarra").join("autoguardado.pizarra"))
+}

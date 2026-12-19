@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Visor de paquetes · Intuos PT S</title>
+<style>
+  :root {
+    --bg: #0e1013; --panel: #161a1f; --panel2: #1c2128; --line: #262c35;
+    --text: #d7dde5; --dim: #7d8794; --faint: #4a525d;
+    --id: #8b93a1; --status: #e5a54b; --x: #5aa9e6; --y: #4fc3a1; --p: #e0607e; --rest: #3a414b;
+    --on: #f2c14e; --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Inter", sans-serif; }
+  header { display: flex; align-items: center; gap: 18px; padding: 12px 20px;
+    border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+  h1 { font-size: 15px; font-weight: 600; margin: 0; letter-spacing: .2px; }
+  h1 small { color: var(--dim); font-weight: 400; margin-left: 6px; font-family: var(--mono); }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #c0392b; display: inline-block; margin-right: 6px; }
+  .dot.ok { background: #3ecf6e; box-shadow: 0 0 8px #3ecf6e88; }
+  .stat { color: var(--dim); font-family: var(--mono); font-size: 12px; }
+  .stat b { color: var(--text); font-weight: 500; }
+  .spacer { flex: 1; }
+  button, select { background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 10px; font: inherit; cursor: pointer; }
+  button:hover, select:hover { border-color: var(--faint); }
+  button.active { background: #2a3442; border-color: #3d4b5e; }
+  label.chk { color: var(--dim); display: flex; gap: 6px; align-items: center; cursor: pointer; }
+
+  main { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(420px, 1fr); gap: 16px;
+    padding: 16px 20px; height: calc(100% - 58px); }
+  .col { display: flex; flex-direction: column; gap: 16px; min-height: 0; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  section h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: var(--dim);
+    margin: 0 0 12px; font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
+  section h2 span { text-transform: none; letter-spacing: 0; font-weight: 400; }
+
+  /* Flujo */
+  #stream-sec { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  #stream { flex: 1; overflow-y: auto; font-family: var(--mono); font-size: 12px; }
+  .row { display: flex; align-items: center; gap: 10px; padding: 2px 0; border-bottom: 1px solid #1a1e24; }
+  .row .meta { color: var(--faint); width: 128px; flex: none; white-space: nowrap; }
+  .row .meta .if0 { color: var(--x); } .row .meta .if1 { color: var(--y); } .row .meta .if2 { color: var(--p); }
+  .bytes { display: flex; flex-wrap: wrap; gap: 3px; }
+  .b { width: 24px; text-align: center; border-radius: 3px; padding: 1px 0; color: #0e1013; font-weight: 600; }
+  .b.changed { outline: 1.5px solid #fff; outline-offset: -1.5px; }
+  .f-id { background: var(--id); } .f-status { background: var(--status); }
+  .f-x { background: var(--x); } .f-y { background: var(--y); } .f-p { background: var(--p); }
+  .f-rest { background: var(--rest); color: var(--text); font-weight: 400; }
+  .f-raw { background: #2b313a; color: var(--text); font-weight: 400; }
+  .zero { opacity: .45; }
+
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; color: var(--dim); font-size: 12px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+
+  /* Último paquete */
+  #last { display: grid; grid-template-columns: repeat(10, 1fr); gap: 6px; font-family: var(--mono); }
+  .cell { border-radius: 6px; padding: 6px 4px; text-align: center; background: var(--panel2); border: 1px solid var(--line); }
+  .cell .h { font-size: 15px; font-weight: 600; }
+  .cell .d { font-size: 10px; color: var(--dim); }
+  .cell .n { font-size: 9px; color: var(--faint); }
+  .cell.k-id .h { color: var(--id); } .cell.k-status .h { color: var(--status); }
+  .cell.k-x .h { color: var(--x); } .cell.k-y .h { color: var(--y); } .cell.k-p .h { color: var(--p); }
+  .bits { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; margin-top: 12px; }
+  .bit { text-align: center; padding: 6px 2px; border-radius: 6px; background: var(--panel2); border: 1px solid var(--line);
+    font-family: var(--mono); color: var(--faint); transition: all .08s; }
+  .bit .v { font-size: 10px; } .bit .l { font-size: 11px; font-family: -apple-system, sans-serif; }
+  .bit.on { background: #3a2f14; border-color: var(--on); color: var(--on); }
+  .decoded { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 12px; font-family: var(--mono); }
+  .decoded div { background: var(--panel2); border-radius: 6px; padding: 6px 8px; }
+  .decoded small { color: var(--dim); display: block; font-size: 10px; font-family: -apple-system, sans-serif; }
+  .decoded b { font-size: 16px; font-weight: 500; }
+  #pbar { height: 6px; border-radius: 3px; background: var(--panel2); margin-top: 10px; overflow: hidden; }
+  #pbar div { height: 100%; width: 0; background: var(--p); transition: width .05s; }
+
+  /* Tableta */
+  #tablet-wrap { position: relative; }
+  canvas#tablet { width: 100%; aspect-ratio: 15200 / 9500; background: #0b0d10; border-radius: 8px;
+    border: 1px solid var(--line); display: block; }
+
+  /* Mapa de cambios */
+  #shapes { font-family: var(--mono); font-size: 12px; }
+  .shape { margin-bottom: 10px; }
+  .shape .t { color: var(--dim); margin-bottom: 4px; }
+  .heat { display: flex; gap: 2px; flex-wrap: wrap; }
+  .heat div { width: 14px; height: 18px; border-radius: 2px; background: #3ecf6e; position: relative; }
+  .heat div:hover::after { content: attr(data-tip); position: absolute; bottom: 22px; left: 0; white-space: nowrap;
+    background: #000; color: #fff; padding: 2px 6px; border-radius: 4px; font-size: 11px; z-index: 2; }
+  .hint { color: var(--faint); font-size: 12px; margin: 8px 0 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="dot" id="dot"></span>Visor de paquetes <small>Intuos PT S · 056A:0302</small></h1>
+  <span class="stat">paquetes <b id="count">0</b></span>
+  <span class="stat">lápiz <b id="c0">0</b></span>
+  <span class="stat">táctil <b id="c1">0</b></span>
+  <span class="stat">ratón <b id="c2">0</b></span>
+  <span class="stat"><b id="rate">0</b>/s</span>
+  <span class="spacer"></span>
+  <select id="filter">
+    <option value="all">Todas las interfaces</option>
+    <option value="0">Solo lápiz (if0)</option>
+    <option value="1">Solo táctil (if1)</option>
+    <option value="2">Solo ratón (if2)</option>
+  </select>
+  <label class="chk"><input type="checkbox" id="dedupe" checked> Ocultar repetidos</label>
+  <select id="layout" title="Dónde empieza el byte de estado">
+    <option value="1">Formato: [id][estado][X][Y][P]</option>
+    <option value="0">Formato: [estado][X][Y][P]</option>
+  </select>
+  <button id="pause">Pausar</button>
+  <button id="clear">Limpiar</button>
+</header>
+
+<main>
+  <div class="col">
+    <section id="stream-sec">
+      <h2>Flujo en vivo
+        <div class="legend">
+          <span><i style="background:var(--id)"></i>report id</span>
+          <span><i style="background:var(--status)"></i>estado</span>
+          <span><i style="background:var(--x)"></i>X</span>
+          <span><i style="background:var(--y)"></i>Y</span>
+          <span><i style="background:var(--p)"></i>presión</span>
+          <span><i style="background:var(--rest)"></i>resto</span>
+          <span><i style="background:transparent;outline:1.5px solid #fff"></i>ha cambiado</span>
+        </div>
+      </h2>
+      <div id="stream"></div>
+    </section>
+  </div>
+
+  <div class="col" style="overflow-y:auto">
+    <section>
+      <h2>Último paquete del lápiz <span id="last-meta"></span></h2>
+      <div id="last"></div>
+      <div class="bits" id="bits"></div>
+      <div class="decoded">
+        <div><small>X</small><b id="vx">–</b></div>
+        <div><small>Y</small><b id="vy">–</b></div>
+        <div><small>Presión</small><b id="vp">–</b></div>
+        <div><small>Herramienta</small><b id="vt">–</b></div>
+      </div>
+      <div id="pbar"><div></div></div>
+    </section>
+
+    <section>
+      <h2>Superficie <span>trazo según el formato supuesto · <a href="#" id="clear-canvas" style="color:var(--dim)">borrar</a></span></h2>
+      <div id="tablet-wrap"><canvas id="tablet"></canvas></div>
+    </section>
+
+    <section>
+      <h2>¿Qué bytes cambian? <span>por tipo de paquete</span></h2>
+      <div id="shapes"></div>
+      <p class="hint">Cada casilla es un byte. Cuanto más intenso, más veces ha cambiado: los que cambian mucho suelen ser coordenadas o presión.</p>
+    </section>
+  </div>
+</main>
+
+<script>
+const MAX_X = 15200, MAX_Y = 9500, MAX_P = 1023;
+const BIT_NAMES = [
+  [0x80, "rango"], [0x40, "proxim."], [0x20, "válido"], [0x10, "?"],
+  [0x08, "goma"], [0x04, "botón 2"], [0x02, "botón 1"], [0x01, "punta"],
+];
+const $ = id => document.getElementById(id);
+const hx = b => b.toString(16).padStart(2, "0");
+
+let paused = false, total = 0, counts = [0, 0], rateCount = 0;
+const prevByShape = new Map();   // "if-len" -> último paquete
+const lastShown = new Map();     // para ocultar repetidos
+const shapes = new Map();        // "if-len-id" -> {n, changes[], prev}
+
+function statusIndex() { return +$("layout").value; }
+
+// Qué campo es cada byte según el formato supuesto (solo lápiz).
+function fieldOf(iface, d, i) {
+  if (iface !== 0) return "raw";
+  const s = statusIndex();
+  if (s === 1 && i === 0) return "id";
+  const r = i - s;
+  if (r === 0) return "status";
+  if (r === 1 || r === 2) return "x";
+  if (r === 3 || r === 4) return "y";
+  if (r === 5 || r === 6) return "p";
+  return "rest";
+}
+
+function decode(d) {
+  const s = statusIndex();
+  if (d.length < s + 7) return null;
+  if (s === 1 && d[0] !== 0x02) return null;
+  const st = d[s], le = i => d[i] | (d[i + 1] << 8);
+  return { st, x: le(s + 1), y: le(s + 3), p: le(s + 5) & 0x3ff,
+           range: !!(st & 0x80), tip: !!(st & 0x01), eraser: !!(st & 0x08) };
+}
+
+// ---------- Flujo ----------
+let t0 = null;
+function addRow(pkt) {
+  const { t, if: iface, d } = pkt;
+  const key = iface + "-" + d.length;
+  const prev = prevByShape.get(key);
+  prevByShape.set(key, d);
+
+  const sig = key + ":" + d.join(",");
+  if ($("dedupe").checked && lastShown.get(key) === sig) return;
+  lastShown.set(key, sig);
+
+  const f = $("filter").value;
+  if (f !== "all" && +f !== iface) return;
+
+  if (t0 === null) t0 = t;
+  const row = document.createElement("div");
+  row.className = "row";
+  const meta = document.createElement("span");
+  meta.className = "meta";
+  meta.innerHTML = `${((t - t0) / 1000).toFixed(3).padStart(8, " ")}s <span class="if${iface}">if${iface}</span> [${d.length}]`;
+  const bytes = document.createElement("span");
+  bytes.className = "bytes";
+  bytes.innerHTML = d.map((b, i) => {
+    const cls = ["b", "f-" + fieldOf(iface, d, i)];
+    if (prev && prev[i] !== b) cls.push("changed");
+    if (b === 0) cls.push("zero");
+    return `<span class="${cls.join(" ")}" title="byte ${i} = ${b} (0b${b.toString(2).padStart(8, "0")})">${hx(b)}</span>`;
+  }).join("");
+  row.append(meta, bytes);
+  const s = $("stream");
+  const atBottom = s.scrollHeight - s.scrollTop - s.clientHeight < 40;
+  s.append(row);
+  while (s.children.length > 400) s.firstChild.remove();
+  if (atBottom) s.scrollTop = s.scrollHeight;
+}
+
+// ---------- Último paquete ----------
+const LABELS = { id: "id", status: "estado", x: "X", y: "Y", p: "presión", rest: "", raw: "" };
+function showLast(d) {
+  $("last").innerHTML = d.slice(0, 20).map((b, i) => {
+    const k = fieldOf(0, d, i);
+    return `<div class="cell k-${k}"><div class="n">byte ${i}</div><div class="h">${hx(b)}</div><div class="d">${b} · ${LABELS[k]}</div></div>`;
+  }).join("");
+  $("last-meta").textContent = `${d.length} bytes`;
+  const st = d[statusIndex()] ?? 0;
+  $("bits").innerHTML = BIT_NAMES.map(([m, n]) =>
+    `<div class="bit ${st & m ? "on" : ""}"><div class="v">0x${hx(m)}</div><div class="l">${n}</div></div>`).join("");
+  const ev = decode(d);
+  if (ev) {
+    $("vx").textContent = ev.x; $("vy").textContent = ev.y; $("vp").textContent = ev.p;
+    $("vt").textContent = !ev.range ? "fuera" : ev.eraser ? "goma" : "lápiz";
+    $("pbar").firstElementChild.style.width = (100 * ev.p / MAX_P) + "%";
+    draw(ev);
+  }
+}
+
+// ---------- Superficie ----------
+const cv = $("tablet"), ctx = cv.getContext("2d");
+let last = null, cursor = null;
+function resize() {
+  const r = cv.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+  cv.width = r.width * dpr; cv.height = r.height * dpr;
+  trail.width = cv.width; trail.height = cv.height; last = null; render();
+}
+const trail = document.createElement("canvas"), tctx = trail.getContext("2d");
+function draw(ev) {
+  if (!ev.range) { last = null; cursor = null; render(); return; }
+  const x = ev.x / MAX_X * trail.width, y = ev.y / MAX_Y * trail.height;
+  cursor = { x, y, tip: ev.tip, eraser: ev.eraser };
+  if (ev.tip && last) {
+    tctx.strokeStyle = ev.eraser ? "#0b0d10" : `hsl(${340 - ev.p / MAX_P * 40} 75% ${55 + ev.p / MAX_P * 15}%)`;
+    tctx.lineWidth = ev.eraser ? 24 : 1 + ev.p / MAX_P * 10 * (devicePixelRatio || 1);
+    tctx.lineCap = "round";
+    tctx.beginPath(); tctx.moveTo(last.x, last.y); tctx.lineTo(x, y); tctx.stroke();
+  }
+  last = ev.tip ? { x, y } : null;
+  render();
+}
+function render() {
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.strokeStyle = "#1b2027"; ctx.lineWidth = 1;
+  for (let i = 1; i < 8; i++) { const gx = cv.width * i / 8; ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, cv.height); ctx.stroke(); }
+  for (let i = 1; i < 5; i++) { const gy = cv.height * i / 5; ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(cv.width, gy); ctx.stroke(); }
+  ctx.drawImage(trail, 0, 0);
+  if (cursor) {
+    ctx.strokeStyle = cursor.tip ? "#e0607e" : "#5aa9e6"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(cursor.x, cursor.y, 9, 0, Math.PI * 2); ctx.stroke();
+  }
+}
+addEventListener("resize", resize);
+$("clear-canvas").onclick = e => { e.preventDefault(); tctx.clearRect(0, 0, trail.width, trail.height); render(); };
+
+// ---------- Mapa de cambios ----------
+function track(pkt) {
+  const { if: iface, d } = pkt;
+  const key = `if${iface} · ${d.length} bytes · byte0=0x${hx(d[0] ?? 0)}`;
+  let s = shapes.get(key);
+  if (!s) { s = { n: 0, changes: new Array(d.length).fill(0), prev: null }; shapes.set(key, s); }
+  s.n++;
+  if (s.prev) d.forEach((b, i) => { if (s.prev[i] !== b) s.changes[i]++; });
+  s.prev = d;
+}
+function renderShapes() {
+  const list = [...shapes.entries()].sort((a, b) => b[1].n - a[1].n);
+  $("shapes").innerHTML = list.map(([k, s]) => {
+    const max = Math.max(1, ...s.changes);
+    const cells = s.changes.map((c, i) =>
+      `<div style="opacity:${0.08 + 0.92 * c / max}" data-tip="byte ${i}: ${c} cambios"></div>`).join("");
+    return `<div class="shape"><div class="t">${k} — ${s.n} paquetes</div><div class="heat">${cells}</div></div>`;
+  }).join("") || '<p class="hint">Aún no hay paquetes. Pasa el lápiz por la tableta.</p>';
+}
+
+// ---------- Conexión ----------
+function connect() {
+  const es = new EventSource("/events");
+  es.onopen = () => $("dot").classList.add("ok");
+  es.onerror = () => $("dot").classList.remove("ok");
+  es.onmessage = e => {
+    const pkt = JSON.parse(e.data);
+    total++; rateCount++; counts[pkt.if] = (counts[pkt.if] || 0) + 1;
+    track(pkt);
+    if (paused) return;
+    addRow(pkt);
+    if (pkt.if === 0) showLast(pkt.d);
+  };
+}
+setInterval(() => {
+  $("count").textContent = total; $("c0").textContent = counts[0]; $("c1").textContent = counts[1] || 0; $("c2").textContent = counts[2] || 0;
+  $("rate").textContent = rateCount; rateCount = 0;
+  renderShapes();
+}, 1000);
+
+$("pause").onclick = () => { paused = !paused; $("pause").textContent = paused ? "Reanudar" : "Pausar"; $("pause").classList.toggle("active", paused); };
+$("clear").onclick = () => { $("stream").innerHTML = ""; shapes.clear(); lastShown.clear(); t0 = null; renderShapes(); };
+$("layout").onchange = () => { tctx.clearRect(0, 0, trail.width, trail.height); render(); };
+
+resize();
+renderShapes();
+showLast([]);
+connect();
+</script>
+</body>
+</html>

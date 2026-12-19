@@ -1,0 +1,212 @@
+//! Estilo "cristal": paneles flotantes translúcidos, botones redondos e iconos
+//! dibujados a mano (sin fuentes de iconos externas).
+
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Frame, Margin, Painter, Pos2, Rect, Response, Sense,
+    Shadow, Shape, Stroke, Vec2, pos2, vec2,
+};
+
+pub const ACCENT: Color32 = Color32::from_rgb(10, 132, 255);
+
+#[derive(Clone, Copy)]
+pub struct Glass {
+    pub dark: bool,
+}
+
+impl Glass {
+    pub fn frame(self) -> Frame {
+        let (fill, border) = if self.dark {
+            (Color32::from_rgba_unmultiplied(44, 47, 56, 205), Color32::from_rgba_unmultiplied(255, 255, 255, 28))
+        } else {
+            (Color32::from_rgba_unmultiplied(255, 255, 255, 200), Color32::from_rgba_unmultiplied(0, 0, 0, 20))
+        };
+        Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::symmetric(8, 6))
+            .shadow(Shadow {
+                offset: [0, 10],
+                blur: 32,
+                spread: 0,
+                color: Color32::from_black_alpha(if self.dark { 90 } else { 34 }),
+            })
+    }
+
+    pub fn fg(self) -> Color32 {
+        if self.dark { Color32::from_rgb(232, 234, 240) } else { Color32::from_rgb(40, 42, 48) }
+    }
+    pub fn dim(self) -> Color32 {
+        if self.dark { Color32::from_rgb(150, 155, 168) } else { Color32::from_rgb(120, 124, 134) }
+    }
+    fn hover(self) -> Color32 {
+        if self.dark { Color32::from_white_alpha(22) } else { Color32::from_black_alpha(14) }
+    }
+
+    /// Botón redondo con icono. `selected` lo pinta con el color de acento.
+    pub fn icon_button(self, ui: &mut egui::Ui, selected: bool, tip: &str, icon: Icon) -> Response {
+        let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+        let p = ui.painter();
+        let fg = if selected {
+            p.rect_filled(rect.shrink(1.0), 10.0, ACCENT);
+            Color32::WHITE
+        } else {
+            if resp.hovered() {
+                p.rect_filled(rect.shrink(1.0), 10.0, self.hover());
+            }
+            self.fg()
+        };
+        icon.paint(p, rect.shrink(8.0), fg);
+        resp.on_hover_text(tip)
+    }
+
+    pub fn text_button(self, ui: &mut egui::Ui, text: &str) -> Response {
+        let font = FontId::proportional(13.0);
+        let w = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), self.fg()).size().x + 18.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, 8.0, self.hover());
+        }
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, font, self.fg());
+        resp
+    }
+
+    pub fn separator(self, ui: &mut egui::Ui) {
+        let (rect, _) = ui.allocate_exact_size(vec2(9.0, 22.0), Sense::hover());
+        let c = if self.dark { Color32::from_white_alpha(30) } else { Color32::from_black_alpha(22) };
+        ui.painter().line_segment([rect.center_top(), rect.center_bottom()], Stroke::new(1.0, c));
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Pen,
+    Highlighter,
+    Eraser,
+    Text,
+    Select,
+    Undo,
+    Redo,
+    Image,
+    Background,
+    Menu,
+    Plus,
+    Minus,
+    Fit,
+}
+
+impl Icon {
+    pub fn paint(self, p: &Painter, r: Rect, c: Color32) {
+        let s = Stroke::new(1.7, c);
+        let at = |x: f32, y: f32| pos2(r.min.x + x * r.width(), r.min.y + y * r.height());
+        match self {
+            Icon::Pen => {
+                p.line_segment([at(0.25, 0.75), at(0.85, 0.15)], Stroke::new(2.6, c));
+                p.add(Shape::convex_polygon(vec![at(0.08, 0.92), at(0.2, 0.65), at(0.35, 0.8)], c, Stroke::NONE));
+            }
+            Icon::Highlighter => {
+                let soft = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 150);
+                p.line_segment([at(0.2, 0.8), at(0.8, 0.2)], Stroke::new(6.0, soft));
+                p.line_segment([at(0.05, 0.98), at(0.6, 0.98)], Stroke::new(2.0, c));
+            }
+            Icon::Eraser => {
+                let pts = vec![at(0.1, 0.62), at(0.5, 0.2), at(0.9, 0.55), at(0.55, 0.92), at(0.38, 0.92)];
+                p.add(Shape::closed_line(pts, s));
+                p.line_segment([at(0.28, 0.44), at(0.7, 0.78)], s);
+                p.line_segment([at(0.38, 0.92), at(0.95, 0.92)], s);
+            }
+            Icon::Text => {
+                p.text(r.center(), Align2::CENTER_CENTER, "T", FontId::proportional(r.height() * 1.15), c);
+            }
+            Icon::Select => {
+                let pts = vec![at(0.2, 0.05), at(0.2, 0.85), at(0.42, 0.65), at(0.58, 0.98), at(0.7, 0.92), at(0.55, 0.6), at(0.82, 0.6)];
+                p.add(Shape::closed_line(pts, s));
+            }
+            Icon::Undo | Icon::Redo => {
+                let flip = matches!(self, Icon::Redo);
+                let fx = |x: f32| if flip { 1.0 - x } else { x };
+                let mut arc = Vec::new();
+                for k in 0..=12 {
+                    let a = std::f32::consts::PI * (1.0 - k as f32 / 12.0);
+                    arc.push(at(fx(0.5 + 0.32 * a.cos()), 0.62 - 0.3 * a.sin()));
+                }
+                arc.push(at(fx(0.82), 0.85));
+                p.add(Shape::line(arc, s));
+                p.add(Shape::line(vec![at(fx(0.06), 0.42), at(fx(0.18), 0.66), at(fx(0.38), 0.52)], s));
+            }
+            Icon::Image => {
+                p.rect_stroke(r.shrink(1.0), 3.0, s, egui::StrokeKind::Inside);
+                p.add(Shape::line(vec![at(0.1, 0.85), at(0.38, 0.5), at(0.6, 0.72), at(0.72, 0.6), at(0.92, 0.82)], s));
+                p.circle_filled(at(0.7, 0.3), 2.0, c);
+            }
+            Icon::Background => {
+                for y in [0.15, 0.5, 0.85] {
+                    for x in [0.15, 0.5, 0.85] {
+                        p.circle_filled(at(x, y), 1.7, c);
+                    }
+                }
+            }
+            Icon::Menu => {
+                for y in [0.25, 0.5, 0.75] {
+                    p.line_segment([at(0.12, y), at(0.88, y)], s);
+                }
+            }
+            Icon::Plus => {
+                p.line_segment([at(0.2, 0.5), at(0.8, 0.5)], s);
+                p.line_segment([at(0.5, 0.2), at(0.5, 0.8)], s);
+            }
+            Icon::Minus => {
+                p.line_segment([at(0.2, 0.5), at(0.8, 0.5)], s);
+            }
+            Icon::Fit => {
+                for (x, y, dx, dy) in [(0.1, 0.1, 1.0, 1.0), (0.9, 0.1, -1.0, 1.0), (0.1, 0.9, 1.0, -1.0), (0.9, 0.9, -1.0, -1.0)] {
+                    let o = at(x, y);
+                    let l = r.width() * 0.28;
+                    p.add(Shape::line(vec![o + vec2(0.0, dy * l), o, o + vec2(dx * l, 0.0)], s));
+                }
+            }
+        }
+    }
+}
+
+/// Muestra de color redonda; anillo de acento si está elegida.
+pub fn swatch(ui: &mut egui::Ui, color: Color32, selected: bool, dark: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 34.0), Sense::click());
+    let c = rect.center();
+    let p = ui.painter();
+    let r = if resp.hovered() { 8.5 } else { 7.5 };
+    p.circle_filled(c, r, color);
+    let edge = if dark { Color32::from_white_alpha(40) } else { Color32::from_black_alpha(35) };
+    p.circle_stroke(c, r, Stroke::new(1.0, edge));
+    if selected {
+        p.circle_stroke(c, 11.0, Stroke::new(2.0, ACCENT));
+    }
+    resp
+}
+
+/// Punto de grosor: círculo del tamaño aproximado del trazo.
+pub fn width_dot(ui: &mut egui::Ui, radius: f32, selected: bool, g: Glass) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 34.0), Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect.shrink2(vec2(0.0, 4.0)), 8.0, Color32::from_rgba_unmultiplied(10, 132, 255, 40));
+    }
+    p.circle_filled(rect.center(), radius, if selected { ACCENT } else { g.fg() });
+    resp
+}
+
+pub fn chip(painter: &Painter, at: Pos2, text: &str, g: Glass, dot: Option<Color32>) -> Rect {
+    let font = FontId::proportional(12.0);
+    let galley = painter.layout_no_wrap(text.to_owned(), font, g.fg());
+    let pad = vec2(12.0, 7.0);
+    let extra = if dot.is_some() { 14.0 } else { 0.0 };
+    let rect = Rect::from_min_size(at, galley.size() + pad * 2.0 + Vec2::new(extra, 0.0));
+    let f = g.frame();
+    painter.add(f.shadow.as_shape(rect, CornerRadius::same(12)));
+    painter.rect(rect, 12.0, f.fill, f.stroke, egui::StrokeKind::Inside);
+    if let Some(c) = dot {
+        painter.circle_filled(pos2(rect.min.x + pad.x + 3.0, rect.center().y), 3.5, c);
+    }
+    painter.galley(rect.min + pad + vec2(extra, 0.0), galley, g.fg());
+    rect
+}
