@@ -1,12 +1,18 @@
 //! Proyectos y carpetas: cada proyecto es un archivo `.pizarra` dentro de
-//! `~/Documents/Pizarra/Proyectos`, que puede tener subcarpetas.
-//! Borrar es mover a la Papelera de macOS (se puede recuperar).
+//! `~/Documents/Pizarra/Proyectos` (en Windows, `Documentos\Pizarra\Proyectos`),
+//! que puede tener subcarpetas.
+//! Borrar es mover a la Papelera del sistema (se puede recuperar).
 
 use crate::model::Layout;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub const EXT: &str = "pizarra";
+
+// La Papelera de reciclaje de Windows usa la API de Windows, que en macOS no
+// existe: con `#[cfg(windows)]` el módulo solo se compila allí.
+#[cfg(windows)]
+mod papelera_win;
 
 pub fn root() -> PathBuf {
     let r = dirs::document_dir().unwrap_or_else(|| PathBuf::from(".")).join("Pizarra").join("Proyectos");
@@ -110,15 +116,34 @@ pub fn display(dir: &Path) -> String {
     let r = root();
     match dir.strip_prefix(&r) {
         Ok(rel) if rel.as_os_str().is_empty() => "Proyectos".into(),
-        Ok(rel) => format!("Proyectos/{}", rel.to_string_lossy()),
+        // Por componentes y no como texto: Windows separa con `\` y aquí se
+        // quiere enseñar siempre `/`.
+        Ok(rel) => format!("Proyectos/{}", rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")),
         Err(_) => dir.to_string_lossy().into_owned(),
     }
 }
 
 /// Quita caracteres que no valen en un nombre de archivo.
 pub fn sanitize(name: &str) -> String {
-    let s: String = name.chars().map(|c| if matches!(c, '/' | ':' | '\\') { '-' } else { c }).collect();
-    let s = s.trim().trim_start_matches('.').to_owned();
+    sanitize_for(name, cfg!(windows))
+}
+
+/// Como [`sanitize`], diciendo a mano si las reglas son las de Windows (así
+/// se prueban desde cualquier sistema). Windows es más estricto que macOS:
+/// tampoco admite `< > " | ? *`, ni nombres acabados en punto o espacio, ni
+/// los nombres reservados de sus dispositivos antiguos (CON, NUL, COM1…).
+fn sanitize_for(name: &str, windows: bool) -> String {
+    let bad = |c: char| matches!(c, '/' | ':' | '\\') || (windows && (matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || c.is_control()));
+    let s: String = name.chars().map(|c| if bad(c) { '-' } else { c }).collect();
+    let mut s = s.trim().trim_start_matches('.').to_owned();
+    if windows {
+        s = s.trim_end_matches(['.', ' ']).to_owned();
+        let base = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let numbered = base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) && base.ends_with(|c: char| c.is_ascii_digit());
+        if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered {
+            s.push('-');
+        }
+    }
     if s.is_empty() { "Sin título".into() } else { s }
 }
 
@@ -175,7 +200,21 @@ pub fn move_to(path: &Path, dir: &Path) -> Result<PathBuf, String> {
     Ok(to)
 }
 
+/// Mueve a la Papelera de reciclaje de Windows, de donde se puede recuperar.
+/// Devuelve la ruta que tenía (Windows no dice dónde lo guarda por dentro).
+///
+/// Hay dos funciones `trash` con el mismo nombre y la misma firma; los
+/// `#[cfg]` hacen que en cada sistema solo exista una, y el resto de la app
+/// llama a `projects::trash` sin saber cuál le ha tocado.
+#[cfg(windows)]
+pub fn trash(path: &Path) -> Result<PathBuf, String> {
+    papelera_win::send(path)?;
+    Ok(path.to_path_buf())
+}
+
 /// Mueve a la Papelera de macOS (~/.Trash), de donde se puede recuperar.
+/// Devuelve dónde ha quedado.
+#[cfg(not(windows))]
 pub fn trash(path: &Path) -> Result<PathBuf, String> {
     let bin = dirs::home_dir().ok_or("sin carpeta personal")?.join(".Trash");
     std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
@@ -257,5 +296,28 @@ mod tests {
         let pdf = list(&dir).into_iter().find(|e| e.name == "Apuntes").unwrap();
         assert_eq!(pdf.layout, Some(Layout::Pdf { pages: 1 }));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn windows_names_are_stricter() {
+        // En macOS solo molestan `/`, `:` y `\`.
+        assert_eq!(sanitize_for("¿Qué es un *zero-day*?", false), "¿Qué es un *zero-day*?");
+        assert_eq!(sanitize_for("¿Qué es un *zero-day*?", true), "¿Qué es un -zero-day--");
+        assert_eq!(sanitize_for("a<b>c|d\"e", true), "a-b-c-d-e");
+        // Windows no admite nombres acabados en punto o espacio…
+        assert_eq!(sanitize_for("Tema 1. ", true), "Tema 1");
+        assert_eq!(sanitize_for("Tema 1.", false), "Tema 1.");
+        // …ni los de sus dispositivos antiguos.
+        assert_eq!(sanitize_for("CON", true), "CON-");
+        assert_eq!(sanitize_for("com1", true), "com1-");
+        assert_eq!(sanitize_for("Consola", true), "Consola");
+        assert_eq!(sanitize_for("...", true), "Sin título");
+    }
+
+    #[test]
+    fn display_always_uses_forward_slashes() {
+        let sub = root().join("Clase").join("Tema 1");
+        assert_eq!(display(&sub), "Proyectos/Clase/Tema 1");
+        assert_eq!(display(&root()), "Proyectos");
     }
 }

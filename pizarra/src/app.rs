@@ -8,6 +8,7 @@ use crate::theme::{self, ACCENT, Glass, Icon};
 use crate::model::Layout;
 use crate::pen::{self, PenReader, PenSample};
 use crate::projects;
+use crate::tablet;
 use crate::gestures::Action;
 use crate::touch::{self, TouchPad};
 use eframe::egui::{
@@ -537,7 +538,7 @@ impl Pizarra {
 
         // Proyecto abierto (arriba a la izquierda, tras los botones de la ventana)
         egui::Area::new(egui::Id::unique("project-chip"))
-            .anchor(Align2::LEFT_TOP, vec2(84.0, 14.0))
+            .anchor(Align2::LEFT_TOP, vec2(theme::TITLE_INSET, 14.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 g.frame().inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
@@ -550,7 +551,7 @@ impl Pizarra {
                             Layout::Pdf { pages } => format!("  ·  PDF · {pages} pág."),
                         };
                         let mark = if self.file.is_some() && !self.dirty { "" } else { "  •" };
-                        let r = g.text_button(ui, &format!("{name}{fmt}{mark}")).on_hover_text("Proyectos y carpetas  (⌘P)");
+                        let r = g.text_button(ui, &format!("{name}{fmt}{mark}")).on_hover_text(theme::keys("Proyectos y carpetas  (⌘P)"));
                         if r.clicked() {
                             if self.popup == Popup::Projects {
                                 self.popup = Popup::None;
@@ -654,14 +655,14 @@ impl Pizarra {
                 g.frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        if g.icon_button(ui, false, "Deshacer  (⌘Z)", Icon::Undo).clicked() {
+                        if g.icon_button(ui, false, &theme::keys("Deshacer  (⌘Z)"), Icon::Undo).clicked() {
                             self.undo();
                         }
-                        if g.icon_button(ui, false, "Rehacer  (⇧⌘Z)", Icon::Redo).clicked() {
+                        if g.icon_button(ui, false, &theme::keys("Rehacer  (⇧⌘Z)"), Icon::Redo).clicked() {
                             self.redo();
                         }
                         g.separator(ui);
-                        if g.icon_button(ui, false, "Insertar imagen (también ⌘V o arrastrar)", Icon::Image).clicked() {
+                        if g.icon_button(ui, false, &theme::keys("Insertar imagen (también ⌘V o arrastrar)"), Icon::Image).clicked() {
                             self.insert_image_dialog(now, center, view_w);
                         }
                         let bg_open = self.popup == Popup::Background;
@@ -703,7 +704,7 @@ impl Pizarra {
                         if g.icon_button(ui, false, "Alejar", Icon::Minus).clicked() {
                             self.zoom_at(c, 1.0 / 1.25);
                         }
-                        if g.text_button(ui, &format!("{:.0} %", self.zoom * 100.0)).on_hover_text("Volver al 100 %  (⌘0)").clicked() {
+                        if g.text_button(ui, &format!("{:.0} %", self.zoom * 100.0)).on_hover_text(theme::keys("Volver al 100 %  (⌘0)")).clicked() {
                             self.zoom_at(c, 1.0 / self.zoom);
                         }
                         if g.icon_button(ui, false, "Acercar", Icon::Plus).clicked() {
@@ -728,8 +729,17 @@ impl Pizarra {
                 let tool = if p.eraser { "goma" } else { "lápiz" };
                 format!("{tool} · presión {:>3.0} %", p.pressure * 100.0)
             }
-            (pen::STATUS_RECEIVING | pen::STATUS_CONNECTED, _) => "Lápiz listo".to_owned(),
-            _ => "Lápiz sin conectar".to_owned(),
+            // Abierta, pero algo falló (p. ej. no se pudo activar el modo
+            // Wacom): se dice qué, en vez de un «listo» que no es verdad.
+            (pen::STATUS_RECEIVING | pen::STATUS_CONNECTED, _) => match self.pen.problem() {
+                Some(p) => format!("Lápiz: {p}{}", tablet::hint()),
+                None => "Lápiz listo".to_owned(),
+            },
+            // Sin tableta no hay «problema»: sencillamente no está enchufada.
+            _ => match self.pen.problem() {
+                Some(p) => format!("Lápiz: {p}{}", tablet::hint()),
+                None => "Lápiz sin conectar".to_owned(),
+            },
         };
         let touch_txt = match self.touch.status() {
             touch::STATUS_RECEIVING if self.touch.fingers + self.touch.palm_count > 0 => {
@@ -737,7 +747,10 @@ impl Pizarra {
                 format!("táctil · {} dedo(s){palm}", self.touch.fingers)
             }
             touch::STATUS_RECEIVING | touch::STATUS_CONNECTED => "táctil listo".to_owned(),
-            _ => "táctil sin conectar".to_owned(),
+            _ => match self.touch.problem() {
+                Some(p) => format!("táctil: {p}"),
+                None => "táctil sin conectar".to_owned(),
+            },
         };
         let ok = self.pen.status() != pen::STATUS_SEARCHING;
         let (txt, dot) = (format!("{pen_txt}  ·  {touch_txt}"), if ok { green } else { Color32::from_gray(150) });
@@ -1005,7 +1018,8 @@ impl Pizarra {
                             ui.painter().rect_filled(rect, 8.0, ACCENT.linear_multiply(0.18));
                         }
                         ui.painter().text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(13.5), g.fg());
-                        ui.painter().text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, shortcut, FontId::proportional(12.0), g.dim());
+                        // Los atajos se escriben con los símbolos del Mac; `keys` los traduce en Windows.
+                        ui.painter().text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, theme::keys(shortcut), FontId::proportional(12.0), g.dim());
                         r.clicked()
                     };
                     if item(ui, "Proyectos…", "⌘P") {
@@ -1238,6 +1252,15 @@ impl Pizarra {
                             let h: String = d.iter().take(16).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
                             ui.label(mono(h, amber));
                         }
+                    }
+                    ui.add_space(4.0);
+
+                    // --- Qué entradas HID de la tableta se vieron y cuál se abrió
+                    // (en Windows hay varias por interfaz; ver tablet.rs).
+                    ui.label(egui::RichText::new("Dispositivos HID").size(12.5).strong().color(g.fg()));
+                    for line in self.pen.device_log().iter().chain(&self.touch.device_log()).take(12) {
+                        let short: String = line.chars().take(64).collect();
+                        ui.label(mono(short, g.dim()));
                     }
                     ui.add_space(4.0);
 
@@ -1961,7 +1984,7 @@ impl Pizarra {
             painter.text(
                 rect.center() + vec2(0.0, 16.0),
                 Align2::CENTER_CENTER,
-                "Dibuja con el lápiz · T para escribir · ⌘V pega imágenes · dos dedos para moverte · pellizca para el zoom",
+                theme::keys("Dibuja con el lápiz · T para escribir · ⌘V pega imágenes · dos dedos para moverte · pellizca para el zoom"),
                 FontId::proportional(13.5),
                 c,
             );

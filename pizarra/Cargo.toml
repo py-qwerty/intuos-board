@@ -29,5 +29,18 @@ objc2 = "0.6.5"
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
 
+# --- Solo Windows -----------------------------------------------------------
+# Cargo solo descarga y compila estas dependencias cuando el destino es
+# Windows: en macOS es como si no existieran (por eso el código que las usa va
+# siempre detrás de `#[cfg(windows)]`).
+[target.'cfg(windows)'.dependencies]
+# `windows-native`: hidapi escrito en Rust puro sobre la API de Windows; así no
+# hace falta compilar la versión en C de hidapi (ni tener un compilador de C).
+hidapi = { version = "2.6.7", features = ["windows-native"] }
+# API de Windows. Es la misma versión que ya trae eframe (wgpu) por dentro.
+#  - Data_Pdf + Storage_Streams: dibujar páginas de PDF con el motor del sistema.
+#  - Win32_UI_Shell: mandar archivos a la Papelera de reciclaje.
+windows = { version = "0.62.2", features = ["Data_Pdf", "Foundation", "Storage_Streams", "Win32_Foundation", "Win32_UI_Shell"] }
+
 [dev-dependencies]
 tempfile = "3.27.0"

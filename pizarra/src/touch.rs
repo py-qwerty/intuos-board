@@ -18,10 +18,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::gestures::{Dir, TouchEvent};
+use crate::tablet::{self, Diag, Role};
 
-const WACOM_VID: u16 = 0x056A;
-const INTUOS_PT_S_PID: u16 = 0x0302;
-const TOUCH_INTERFACE: i32 = 1;
 /// Rango de las coordenadas táctiles (12 bits en ambos ejes).
 const TOUCH_MAX: f32 = 4096.0;
 /// X e Y usan el mismo rango, pero la superficie es 1,6 veces más ancha que
@@ -181,6 +179,8 @@ pub struct Gesture {
 pub struct TouchPad {
     rx: Receiver<TouchFrame>,
     status: Arc<AtomicU8>,
+    /// Qué encontró el hilo al buscar la tableta y si algo falló.
+    diag: Arc<Diag>,
     prev: BTreeMap<u8, Contact>,
     session: Session,
     tracks: BTreeMap<u8, Track>,
@@ -226,13 +226,25 @@ impl TouchPad {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(AtomicU8::new(STATUS_SEARCHING));
         let st = status.clone();
-        thread::spawn(move || reader_loop(tx, st, ctx));
-        Self { rx, status, prev: BTreeMap::new(), session: Session::default(), tracks: BTreeMap::new(), tap_slots: Default::default(), tap_broken: false, multi_enabled: false, palms: Default::default(),
+        let diag = Arc::new(Diag::default());
+        let dg = diag.clone();
+        thread::spawn(move || reader_loop(tx, st, dg, ctx));
+        Self { rx, status, diag, prev: BTreeMap::new(), session: Session::default(), tracks: BTreeMap::new(), tap_slots: Default::default(), tap_broken: false, multi_enabled: false, palms: Default::default(),
             big_streak: BTreeMap::new(), palm: PalmFilter::default(), palm_count: 0, last_active: Vec::new(), debug: Vec::new(), unknown: Default::default(), packets: 0, buttons: 0, mode: "—", swipe_step: 0.12, last_raw: Vec::new(), capture: None, fingers: 0, sensitivity: 2400.0, separate_pan_zoom: true }
     }
 
     pub fn status(&self) -> u8 {
         self.status.load(Ordering::Relaxed)
+    }
+
+    /// Si la tableta está pero el táctil no se deja abrir, una frase corta.
+    pub fn problem(&self) -> Option<String> {
+        self.diag.problem()
+    }
+
+    /// Qué entradas HID se vieron y qué pasó con cada una (panel de debug).
+    pub fn device_log(&self) -> Vec<String> {
+        self.diag.log()
     }
 
     /// Procesa los paquetes pendientes y devuelve el gesto acumulado.
@@ -540,16 +552,17 @@ fn dist(a: Contact, b: Contact) -> f32 {
     ((a.x - b.x).powi(2) + ((a.y - b.y) / TOUCH_ASPECT).powi(2)).sqrt()
 }
 
-fn reader_loop(tx: Sender<TouchFrame>, status: Arc<AtomicU8>, ctx: egui::Context) {
+fn reader_loop(tx: Sender<TouchFrame>, status: Arc<AtomicU8>, diag: Arc<Diag>, ctx: egui::Context) {
     loop {
         status.store(STATUS_SEARCHING, Ordering::Relaxed);
-        if let Some(dev) = open_touch() {
+        // Qué entrada HID es el táctil depende del sistema: lo decide `tablet.rs`.
+        if let Some(mut port) = tablet::open(Role::Touch, &diag) {
             status.store(STATUS_CONNECTED, Ordering::Relaxed);
             ctx.request_repaint();
             let mut contacts: BTreeMap<u8, Contact> = BTreeMap::new();
             let mut buf = [0u8; 64];
             loop {
-                match dev.read_timeout(&mut buf, 500) {
+                match port.read(&mut buf, 500, |d| d.first() == Some(&0x02)) {
                     Ok(0) => {
                         // Sin datos en 500 ms: si hubo dedos, se han levantado.
                         if !contacts.is_empty() {
@@ -573,15 +586,6 @@ fn reader_loop(tx: Sender<TouchFrame>, status: Arc<AtomicU8>, ctx: egui::Context
         ctx.request_repaint();
         thread::sleep(Duration::from_secs(2));
     }
-}
-
-fn open_touch() -> Option<hidapi::HidDevice> {
-    let api = hidapi::HidApi::new().ok()?;
-    let info = api
-        .device_list()
-        .find(|d| d.vendor_id() == WACOM_VID && d.product_id() == INTUOS_PT_S_PID && d.interface_number() == TOUCH_INTERFACE)?
-        .clone();
-    info.open_device(&api).ok()
 }
 
 fn parse(data: &[u8], contacts: &mut BTreeMap<u8, Contact>) {
@@ -649,6 +653,7 @@ mod tests {
         let p = TouchPad {
             rx,
             status: Arc::new(AtomicU8::new(STATUS_CONNECTED)),
+            diag: Default::default(),
             prev: BTreeMap::new(),
             session: Session::default(),
             tracks: BTreeMap::new(),
@@ -905,6 +910,7 @@ mod replay {
         let mut p = TouchPad {
             rx,
             status: Arc::new(AtomicU8::new(STATUS_CONNECTED)),
+            diag: Default::default(),
             prev: BTreeMap::new(),
             session: Session::default(),
             tracks: BTreeMap::new(),

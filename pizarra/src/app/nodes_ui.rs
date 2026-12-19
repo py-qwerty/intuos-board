@@ -643,7 +643,7 @@ impl Pizarra {
                         }
                         ui.add_space(8.0);
                         ui.label(
-                            egui::RichText::new("Clic: la pone en el centro.  Arrastra: la sueltas donde quieras.\nDespués: doble clic para escribir, tiradores para el tamaño (⇧ mantiene la proporción), ⌥ arrastrando o ⌘D para duplicar.\nPara unirlas: la herramienta «Conector» (C) o las flechitas azules que salen de la figura seleccionada.")
+                            egui::RichText::new(theme::keys("Clic: la pone en el centro.  Arrastra: la sueltas donde quieras.\nDespués: doble clic para escribir, tiradores para el tamaño (⇧ mantiene la proporción), ⌥ arrastrando o ⌘D para duplicar.\nPara unirlas: la herramienta «Conector» (C) o las flechitas azules que salen de la figura seleccionada."))
                                 .size(10.5)
                                 .color(g.dim()),
                         );

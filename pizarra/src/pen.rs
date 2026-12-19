@@ -1,7 +1,9 @@
 //! Driver del lápiz de la Intuos PT S dentro de la app.
 //!
 //! Un hilo abre la interfaz del lápiz (USB 0), la pasa a "modo Wacom"
-//! (feature report `[2, 2]`) y lee paquetes de 10 bytes a ~133 por segundo:
+//! (feature report `[2, 2]`) y lee paquetes de 10 bytes a ~133 por segundo.
+//! Encontrar y abrir la tableta cambia de macOS a Windows: eso vive en
+//! `tablet.rs`; aquí solo se interpretan los paquetes, que son idénticos.
 //!
 //! ```text
 //! byte 0   0x02 (report id)
@@ -14,6 +16,7 @@
 //!
 //! Formato verificado con capturas reales (ver docs/protocolo.md).
 
+use crate::tablet::{self, Diag, Role};
 use eframe::egui;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -21,9 +24,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const WACOM_VID: u16 = 0x056A;
-const INTUOS_PT_S_PID: u16 = 0x0302;
-const PEN_INTERFACE: i32 = 0;
 pub const MAX_X: f32 = 15200.0;
 pub const MAX_Y: f32 = 9500.0;
 pub const MAX_PRESSURE: f32 = 1023.0;
@@ -74,6 +74,8 @@ pub fn parse(data: &[u8], t: f64) -> Option<PenSample> {
 pub struct PenReader {
     rx: Receiver<PenSample>,
     status: Arc<AtomicU8>,
+    /// Qué encontró el hilo al buscar la tableta y si algo falló.
+    diag: Arc<Diag>,
     /// Último estado conocido (para el cursor y los botones).
     pub last: Option<PenSample>,
 }
@@ -83,23 +85,27 @@ impl PenReader {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(AtomicU8::new(STATUS_SEARCHING));
         let st = status.clone();
+        let diag = Arc::new(Diag::default());
+        let dg = diag.clone();
         thread::spawn(move || {
             let epoch = Instant::now();
             loop {
                 st.store(STATUS_SEARCHING, Ordering::Relaxed);
-                if let Some(dev) = open_pen() {
-                    // Modo Wacom: coordenadas absolutas y presión.
-                    let _ = dev.send_feature_report(&[0x02, 0x02]);
+                // `open` ya pide el modo Wacom (coordenadas absolutas y presión).
+                if let Some(mut port) = tablet::open(Role::Pen, &dg) {
                     st.store(STATUS_CONNECTED, Ordering::Relaxed);
                     ctx.request_repaint();
                     let mut buf = [0u8; 64];
                     loop {
-                        match dev.read_timeout(&mut buf, 1000) {
+                        match port.read(&mut buf, 1000, |d| parse(d, 0.0).is_some()) {
                             Ok(0) => {}
                             Ok(n) => {
                                 let t = epoch.elapsed().as_secs_f64();
                                 if let Some(p) = parse(&buf[..n], t) {
-                                    st.store(STATUS_RECEIVING, Ordering::Relaxed);
+                                    // Llegan paquetes de lápiz: lo que fallara al abrir ya no importa.
+                                    if st.swap(STATUS_RECEIVING, Ordering::Relaxed) != STATUS_RECEIVING {
+                                        dg.clear_problem();
+                                    }
                                     if tx.send(p).is_err() {
                                         return;
                                     }
@@ -114,7 +120,17 @@ impl PenReader {
                 thread::sleep(Duration::from_secs(2));
             }
         });
-        Self { rx, status, last: None }
+        Self { rx, status, diag, last: None }
+    }
+
+    /// Si la tableta está pero algo falla, una frase corta que lo explica.
+    pub fn problem(&self) -> Option<String> {
+        self.diag.problem()
+    }
+
+    /// Qué entradas HID se vieron y qué pasó con cada una (panel de debug).
+    pub fn device_log(&self) -> Vec<String> {
+        self.diag.log()
     }
 
     pub fn status(&self) -> u8 {
@@ -133,15 +149,6 @@ impl PenReader {
     pub fn in_range(&self) -> bool {
         self.last.is_some_and(|p| p.in_range)
     }
-}
-
-fn open_pen() -> Option<hidapi::HidDevice> {
-    let api = hidapi::HidApi::new().ok()?;
-    let info = api
-        .device_list()
-        .find(|d| d.vendor_id() == WACOM_VID && d.product_id() == INTUOS_PT_S_PID && d.interface_number() == PEN_INTERFACE)?
-        .clone();
-    info.open_device(&api).ok()
 }
 
 /// Rectángulo de destino (en puntos de la ventana) para un área de la tableta,

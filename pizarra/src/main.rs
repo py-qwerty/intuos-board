@@ -1,5 +1,13 @@
 //! Pizarra: lienzo infinito para dibujar con la tableta, escribir y pegar imágenes.
 
+// En Windows un programa es "de consola" o "de ventanas". Sin esta línea, al
+// abrir pizarra.exe con doble clic aparecería además una ventana negra de
+// consola. Solo se aplica a la versión release (`not(debug_assertions)`): en
+// desarrollo la consola viene bien para ver los mensajes de error.
+// `cfg_attr(condición, atributo)` = "pon este atributo solo si se cumple la
+// condición"; en macOS no hace nada.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use eframe::egui;
 
 mod app;
@@ -16,6 +24,7 @@ mod pdf_doc;
 mod pen;
 mod projects;
 mod shapes;
+mod tablet;
 mod theme;
 mod touch;
 
@@ -42,6 +51,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size([700.0, 450.0])
             .with_drag_and_drop(true)
             // macOS: el lienzo ocupa también la barra de título (solo quedan los semáforos).
+            // En Windows estas tres opciones se ignoran: queda la barra de título normal.
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
             .with_title_shown(false),

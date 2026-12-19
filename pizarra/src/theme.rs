@@ -8,6 +8,29 @@ use eframe::egui::{
 
 pub const ACCENT: Color32 = Color32::from_rgb(10, 132, 255);
 
+/// Hueco a la izquierda del primer panel de arriba. En macOS el lienzo llega
+/// hasta el borde superior de la ventana y ahí están los tres botones de
+/// cerrar/minimizar/ampliar ("semáforos"): hay que dejarles sitio. En Windows
+/// la barra de título es la normal del sistema y no hay nada que esquivar.
+pub const TITLE_INSET: f32 = if cfg!(target_os = "macos") { 84.0 } else { 14.0 };
+
+/// Adapta al sistema un texto que nombra teclas con los símbolos del Mac
+/// (⌘ ⇧ ⌥). En macOS lo deja igual; en Windows escribe «Ctrl», «Mayús» y
+/// «Alt». Los atajos en sí no cambian de código: egui llama `command` a ⌘ en
+/// Mac y a Ctrl en Windows, y la app siempre pregunta por `command`.
+pub fn keys(text: &str) -> String {
+    keys_for(text, cfg!(target_os = "macos"))
+}
+
+/// Como [`keys`], diciendo el sistema a mano (así se prueba en cualquiera).
+fn keys_for(text: &str, mac: bool) -> String {
+    if mac {
+        return text.to_owned();
+    }
+    // Primero la pareja, para que «⇧⌘Z» quede «Ctrl+Mayús+Z» y no «MayúsCtrl+Z».
+    text.replace("⇧⌘", "Ctrl+Mayús+").replace('⌘', "Ctrl+").replace('⇧', "Mayús").replace('⌥', "Alt")
+}
+
 #[derive(Clone, Copy)]
 pub struct Glass {
     pub dark: bool,
@@ -289,14 +312,34 @@ pub fn hand_font(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name(HAND.into()))
 }
 
-/// Carga la letra a mano del sistema (Chalkboard SE, la de "pizarra" de
-/// macOS) como familia propia. Si no está, la familia usa la letra normal,
+/// Letras "a mano" que trae Windows, por orden de preferencia: Segoe Print,
+/// Ink Free (Windows 10 y 11) y Comic Sans. `windir` es la carpeta de Windows
+/// (normalmente `C:\Windows`).
+fn windows_hand_fonts(windir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    ["segoepr.ttf", "Inkfree.ttf", "comic.ttf"].iter().map(|f| windir.join("Fonts").join(f)).collect()
+}
+
+/// Dónde buscar la letra a mano en este sistema, por orden de preferencia.
+fn hand_font_paths() -> Vec<std::path::PathBuf> {
+    if cfg!(windows) {
+        // La carpeta de Windows no siempre es C:\Windows: se pregunta al sistema.
+        let windir = std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot")).unwrap_or_else(|| "C:\\Windows".into());
+        windows_hand_fonts(std::path::Path::new(&windir))
+    } else {
+        // macOS: Chalkboard SE, la letra de "pizarra". En otros sistemas estas
+        // rutas no existen y se usa la letra normal.
+        ["/System/Library/Fonts/Supplemental/ChalkboardSE.ttc", "/System/Library/Fonts/Supplemental/Chalkboard.ttc"].iter().map(Into::into).collect()
+    }
+}
+
+/// Carga la letra a mano del sistema (Chalkboard SE en macOS, Segoe Print en
+/// Windows) como familia propia. Si no está, la familia usa la letra normal,
 /// así la app nunca se queda sin letra (egui se cierra si se le pide una
 /// familia que no existe).
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let mut family = Vec::new();
-    for path in ["/System/Library/Fonts/Supplemental/ChalkboardSE.ttc", "/System/Library/Fonts/Supplemental/Chalkboard.ttc"] {
+    for path in hand_font_paths() {
         if let Ok(bytes) = std::fs::read(path) {
             fonts.font_data.insert(HAND.into(), std::sync::Arc::new(egui::FontData { index: 0, ..egui::FontData::from_owned(bytes) }));
             family.push(HAND.to_owned());
@@ -326,8 +369,27 @@ mod tests {
             widths = (a, b);
         });
         out.textures_delta.clear();
-        if std::path::Path::new("/System/Library/Fonts/Supplemental/ChalkboardSE.ttc").exists() {
+        // Solo se puede exigir si este sistema tiene alguna de las letras.
+        if hand_font_paths().iter().any(|p| p.exists()) {
             assert!((widths.0 - widths.1).abs() > 1.0, "{widths:?}");
         }
+    }
+
+    #[test]
+    fn windows_font_candidates_hang_from_the_windows_folder() {
+        let v = windows_hand_fonts(std::path::Path::new("D:\\WinNT"));
+        let names: Vec<_> = v.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["segoepr.ttf", "Inkfree.ttf", "comic.ttf"]);
+        assert!(v.iter().all(|p| p.starts_with("D:\\WinNT") && p.parent().unwrap().ends_with("Fonts")));
+        // En este sistema siempre hay alguna candidata que probar.
+        assert!(!hand_font_paths().is_empty());
+    }
+
+    #[test]
+    fn shortcut_texts_follow_the_system() {
+        assert_eq!(keys_for("Rehacer  (⇧⌘Z)", true), "Rehacer  (⇧⌘Z)");
+        assert_eq!(keys_for("Rehacer  (⇧⌘Z)", false), "Rehacer  (Ctrl+Mayús+Z)");
+        assert_eq!(keys_for("⌘P", false), "Ctrl+P");
+        assert_eq!(keys_for("⇧ regular  ·  ⌥ desde el centro", false), "Mayús regular  ·  Alt desde el centro");
     }
 }

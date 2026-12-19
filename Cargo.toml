@@ -6,5 +6,9 @@ edition = "2024"
 [dependencies]
 hidapi = "2.6.7"
 
+# En Windows, hidapi en Rust puro (sin compilar su versión en C). Igual que en `pizarra`.
+[target.'cfg(windows)'.dependencies]
+hidapi = { version = "2.6.7", features = ["windows-native"] }
+
 [workspace]
 members = [".", "pizarra"]

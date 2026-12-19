@@ -5,8 +5,15 @@
 //!
 //! - **El PDF no se convierte en imágenes al importarlo.** Se guarda tal cual
 //!   dentro del proyecto (`Doc::pdf`) y se *dibuja* cada vez que hace falta con
-//!   Quartz, el motor de PDF que trae macOS (el mismo de Vista Previa). Por eso
-//!   no hay ninguna biblioteca externa (.dylib) que repartir con la app.
+//!   el motor de PDF del sistema: Quartz en macOS (el de Vista Previa) y
+//!   `Windows.Data.Pdf` en Windows (el de Edge). Por eso no hay ninguna
+//!   biblioteca externa (.dylib / .dll) que repartir con la app.
+//!
+//! - **Un motor por sistema, una sola interfaz.** Cada motor vive en su módulo
+//!   (`quartz`, `winrt`) y ofrece exactamente lo mismo: `Renderer::open`,
+//!   `page_count`, `page_size_pt` y `render`. Más abajo, un `use … as motor`
+//!   con `#[cfg]` elige cuál se compila; todo lo demás (teselas, niveles,
+//!   hilos, caché) es código común que no sabe en qué sistema está.
 //!
 //! - **Nitidez con zoom: teselas.** Una textura con la página entera a zoom
 //!   12× ocuparía gigas. En su lugar la página se parte en una rejilla de
@@ -52,6 +59,46 @@ const WORKERS: usize = 2;
 /// "Nivel" reservado para la miniatura de página entera.
 const BASE: i32 = i32::MIN;
 
+// ---------------------------------------------------------------- motor según el sistema
+//
+// `#[cfg(condición)]` hace que la línea de debajo solo exista al compilar para
+// ese sistema. De estas tres parejas siempre queda exactamente una, así que
+// `motor::Renderer` existe en todos los sistemas y siempre con los mismos
+// métodos. (`windows` es la forma corta de `target_os = "windows"`.)
+#[cfg(target_os = "macos")]
+use quartz as motor;
+
+#[cfg(windows)]
+mod winrt;
+#[cfg(windows)]
+use winrt as motor;
+
+#[cfg(not(any(target_os = "macos", windows)))]
+use sin_motor as motor;
+
+/// Ejecuta `f` en un hilo aparte y espera su resultado.
+///
+/// Solo hace falta en Windows: su API de PDF es asíncrona y aquí se espera
+/// "parado" a que termine. Hacer eso en el hilo de la ventana puede dejarla
+/// bloqueada (ese hilo es el que reparte los mensajes del sistema); en un
+/// hilo propio, recién creado, no hay ese riesgo. Abrir un PDF o exportarlo
+/// se llama desde la interfaz, de ahí este desvío.
+#[cfg(windows)]
+fn off_ui_thread<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    // `scope` permite que el hilo use datos prestados (los bytes del PDF)
+    // porque garantiza que termina antes de volver.
+    match std::thread::scope(|s| s.spawn(f).join()) {
+        Ok(v) => v,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// En macOS Quartz es síncrono: se llama directamente, sin hilo.
+#[cfg(not(windows))]
+fn off_ui_thread<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
 // ---------------------------------------------------------------- importar
 
 /// Convierte los bytes de un PDF en un documento nuevo: una página del lienzo
@@ -72,25 +119,29 @@ pub fn import(bytes: Vec<u8>) -> Result<Doc, String> {
 
 /// Tamaño visible de cada página (recorte y giro aplicados), en unidades del mundo.
 pub fn page_sizes(bytes: &[u8]) -> Result<Vec<[f32; 2]>, String> {
-    let r = quartz::Renderer::open(bytes)?;
-    Ok((0..r.page_count())
-        .map(|i| {
-            // Una página ilegible no debe impedir abrir el resto: se supone A4.
-            let [w, h] = r.page_size_pt(i).unwrap_or([595.276, 841.89]);
-            [w * PT_TO_WORLD, h * PT_TO_WORLD]
-        })
-        .collect())
+    off_ui_thread(|| {
+        let r = motor::Renderer::open(bytes)?;
+        Ok((0..r.page_count())
+            .map(|i| {
+                // Una página ilegible no debe impedir abrir el resto: se supone A4.
+                let [w, h] = r.page_size_pt(i).unwrap_or([595.276, 841.89]);
+                [w * PT_TO_WORLD, h * PT_TO_WORLD]
+            })
+            .collect())
+    })
 }
 
 /// Dibuja una página entera a `dpi` puntos por pulgada. Devuelve (ancho, alto, RGBA).
 /// Se usa al exportar cuando no se puede reutilizar el PDF original.
 pub fn rasterize_page(bytes: &[u8], page: usize, dpi: f32) -> Result<(u32, u32, Vec<u8>), String> {
-    let r = quartz::Renderer::open(bytes)?;
-    let [w, h] = r.page_size_pt(page).ok_or("página no encontrada")?;
-    let scale = dpi / 72.0;
-    let (pw, ph) = ((w * scale).ceil().max(1.0) as u32, (h * scale).ceil().max(1.0) as u32);
-    let rgba = r.render(page, scale as f64, 0, 0, pw, ph).ok_or("no se pudo dibujar la página")?;
-    Ok((pw, ph, rgba))
+    off_ui_thread(|| {
+        let r = motor::Renderer::open(bytes)?;
+        let [w, h] = r.page_size_pt(page).ok_or("página no encontrada")?;
+        let scale = dpi / 72.0;
+        let (pw, ph) = ((w * scale).ceil().max(1.0) as u32, (h * scale).ceil().max(1.0) as u32);
+        let rgba = r.render(page, scale as f64, 0, 0, pw, ph).ok_or("no se pudo dibujar la página")?;
+        Ok((pw, ph, rgba))
+    })
 }
 
 // ---------------------------------------------------------------- niveles y teselas
@@ -220,7 +271,8 @@ impl Drop for Workers {
 fn worker(shared: Arc<(Mutex<Shared>, Condvar)>, data: Arc<Vec<u8>>, tx: Sender<(Key, egui::ColorImage)>, ctx: egui::Context) {
     // Cada hilo abre el PDF por su cuenta: un documento de Quartz no se debe
     // compartir entre hilos, pero varios documentos independientes sí.
-    let Ok(renderer) = quartz::Renderer::open(&data) else { return };
+    // (En Windows se hace igual: así el código es el mismo.)
+    let Ok(renderer) = motor::Renderer::open(&data) else { return };
     let (lock, cond) = &*shared;
     loop {
         let job = {
@@ -239,7 +291,7 @@ fn worker(shared: Arc<(Mutex<Shared>, Condvar)>, data: Arc<Vec<u8>>, tx: Sender<
                 };
             }
         };
-        // Escala en píxeles por punto PDF (Quartz trabaja en puntos).
+        // Escala en píxeles por punto PDF (los motores trabajan en puntos).
         let px_per_pt = (job.scale * PT_TO_WORLD) as f64;
         let image = renderer
             .render(job.key.page as usize, px_per_pt, job.x, job.y, job.w, job.h)
@@ -547,13 +599,15 @@ mod quartz {
     }
 }
 
-/// En otros sistemas no hay Quartz: la app compila, pero no abre PDF.
-#[cfg(not(target_os = "macos"))]
-mod quartz {
+/// En otros sistemas (Linux…) no hay motor: la app compila, pero no abre PDF.
+/// Tiene los mismos métodos que los motores de verdad para que el resto del
+/// módulo no necesite ningún `#[cfg]`.
+#[cfg(not(any(target_os = "macos", windows)))]
+mod sin_motor {
     pub struct Renderer;
     impl Renderer {
         pub fn open(_: &[u8]) -> Result<Self, String> {
-            Err("abrir PDF solo está disponible en macOS".into())
+            Err("Abrir PDF aún no está disponible en este sistema".into())
         }
         pub fn page_count(&self) -> usize {
             0
@@ -635,6 +689,48 @@ mod tests {
         let t = |x: u32, y: u32| tile[((y * 128 + x) * 4) as usize];
         assert_eq!(t(44, 44), 0); // (300, 300) de la página
         assert_eq!(t(44, 120), 255);
+
+        assert!(import(b"esto no es un pdf".to_vec()).is_err());
+    }
+
+    /// Lo mismo con el motor de Windows. Las comprobaciones son más holgadas
+    /// que las de Quartz (cada motor redondea y suaviza los bordes a su
+    /// manera): basta con que el tamaño cuadre y la raya esté en su sitio.
+    #[cfg(windows)]
+    #[test]
+    fn winrt_opens_and_renders_our_own_pdf() {
+        use crate::model::{Item, Stroke, StrokePoint};
+        let mut src = Doc { layout: Layout::A4 { pages: 2, landscape: false }, ..Default::default() };
+        src.background = Background { pattern: Pattern::Plain, paper: Paper::White };
+        let points = (0..20).map(|i| StrokePoint { x: 100.0 + i as f32 * 20.0, y: 300.0, w: 40.0 }).collect();
+        src.items.push(Item::Stroke(Stroke { points, color: [0, 0, 0, 255], highlighter: false, cache: Default::default(), parent: None }));
+        let bytes = crate::pdf::render(&src).unwrap();
+
+        let doc = import(bytes.clone()).unwrap();
+        assert_eq!(doc.layout, Layout::Pdf { pages: 2 });
+        let pages = doc.pages();
+        assert_eq!(pages.len(), 2);
+        assert!((pages[0].width() - crate::model::A4_W).abs() < 1.5 && (pages[0].height() - crate::model::A4_H).abs() < 1.5, "{:?}", pages[0]);
+
+        // A 96 ppp un píxel es una unidad del mundo: la raya (40 de gruesa)
+        // pasa por (300, 300) y el papel de (300, 600) está en blanco.
+        let (w, h, rgba) = rasterize_page(&bytes, 0, 96.0).unwrap();
+        assert!((793..=795).contains(&w) && (1122..=1124).contains(&h), "{w} × {h}");
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        let px = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        assert!(px(300, 300)[0] < 60 && px(300, 300)[3] == 255, "la raya no está donde debe: {:?}", px(300, 300));
+        assert!(px(300, 600)[0] > 200, "el papel no es blanco: {:?}", px(300, 600));
+
+        // Una tesela suelta coincide con el mismo trozo de la página entera.
+        let r = winrt::Renderer::open(&bytes).unwrap();
+        let tile = r.render(0, 96.0 / 72.0, 256, 256, 128, 128).unwrap();
+        assert_eq!(tile.len(), 128 * 128 * 4);
+        let t = |x: u32, y: u32| tile[((y * 128 + x) * 4) as usize];
+        assert!(t(44, 44) < 60, "tesela: falta la raya ({})", t(44, 44)); // (300, 300) de la página
+        assert!(t(44, 120) > 200, "tesela: el papel no es blanco ({})", t(44, 120));
 
         assert!(import(b"esto no es un pdf".to_vec()).is_err());
     }

@@ -166,7 +166,7 @@ impl Pizarra {
                     }
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new("Arrastra para dibujarla  ·  ⇧ regular / ángulos de 15°  ·  ⌥ desde el centro")
+                        egui::RichText::new(theme::keys("Arrastra para dibujarla  ·  ⇧ regular / ángulos de 15°  ·  ⌥ desde el centro"))
                             .size(11.0)
                             .color(g.dim()),
                     );
