@@ -129,6 +129,8 @@ pub struct Pizarra {
     pen_last_near: f64,
     /// Centro del gesto táctil en pantalla (se marca con una cruz).
     touch_center: Option<Pos2>,
+    /// Hasta cuándo se ve la cruz (segundos).
+    cross_until: f64,
     /// Modo foco: paneles ocultos.
     focus: bool,
     /// Modo debug: mapa de la tableta, lápiz, dedos, palmas, eventos.
@@ -175,6 +177,7 @@ impl Pizarra {
             pen_pan_last: None,
             pen_last_near: f64::MIN,
             touch_center: None,
+            cross_until: f64::MIN,
             focus: false,
             debug: false,
             last_buttons: 0,
@@ -1103,13 +1106,19 @@ impl Pizarra {
             self.popup = Popup::None;
         }
 
-        // --- Trackpad del Mac: dos dedos = mover, pellizcar (o ⌘/Ctrl + rueda) = zoom
+        // --- Trackpad del Mac: igual que el táctil de la tableta.
+        // Dos dedos = mover, pellizcar (o ⌘/Ctrl + rueda) = zoom.
         if response.hovered() {
             let (zoom_delta, scroll) = ctx.input(|i| (i.zoom_delta(), i.smooth_scroll_delta()));
-            if zoom_delta != 1.0 {
-                self.zoom_at(pointer.unwrap_or(rect.center()), zoom_delta);
-            } else if scroll != Vec2::ZERO {
-                self.offset += scroll;
+            if zoom_delta != 1.0 || scroll != Vec2::ZERO {
+                let anchor = if self.ink.zoom_to_screen_center { rect.center() } else { pointer.unwrap_or(rect.center()) };
+                if zoom_delta != 1.0 {
+                    self.zoom_at(anchor, zoom_delta);
+                } else {
+                    self.offset += scroll;
+                }
+                self.touch_center = Some(anchor);
+                self.cross_until = now + 0.3;
             }
         }
 
@@ -1143,9 +1152,14 @@ impl Pizarra {
         if let Some(c) = g.center {
             // La cruz marca el punto hacia el que se hace el zoom.
             self.touch_center = Some(if self.ink.zoom_to_screen_center { rect.center() } else { to_screen(c) });
+            self.cross_until = now + 0.3;
+        } else if self.touch.fingers > 0 && self.touch_center.is_some() && !pen_near {
+            self.cross_until = self.cross_until.max(now + 0.3);
         }
-        if self.touch.fingers == 0 || pen_near || !self.ink.show_touch_cross {
+        if pen_near || !self.ink.show_touch_cross || now > self.cross_until {
             self.touch_center = None;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         if g.zoom != 1.0 {
             let anchor = if self.ink.zoom_to_screen_center {
@@ -1179,7 +1193,8 @@ impl Pizarra {
                 Tool::Select => self.input_select(&response, &painter, origin),
             }
             match self.tool {
-                Tool::Pen | Tool::Highlighter if response.hovered() => ctx.set_cursor_icon(CursorIcon::Crosshair),
+                // Sin cursor del sistema: se dibuja el propio (un aro del tamaño del trazo).
+                Tool::Pen | Tool::Highlighter if response.hovered() => ctx.set_cursor_icon(CursorIcon::None),
                 Tool::Text if response.hovered() => ctx.set_cursor_icon(CursorIcon::Text),
                 _ => {}
             }
@@ -1209,14 +1224,25 @@ impl Pizarra {
             }
         }
 
-        // Cruz en el centro del gesto táctil (mover / zoom)
+        // Cruz en el centro del zoom (táctil de la tableta y trackpad)
         if let Some(c) = self.touch_center {
-            let halo = if self.glass().dark { Color32::from_black_alpha(160) } else { Color32::from_white_alpha(220) };
-            for (w, col) in [(4.0, halo), (1.6, ACCENT)] {
-                painter.line_segment([c - vec2(14.0, 0.0), c + vec2(14.0, 0.0)], EStroke::new(w, col));
-                painter.line_segment([c - vec2(0.0, 14.0), c + vec2(0.0, 14.0)], EStroke::new(w, col));
+            let dark = self.glass().dark;
+            let halo = if dark { Color32::from_black_alpha(150) } else { Color32::from_white_alpha(210) };
+            let ink = if dark { Color32::from_white_alpha(230) } else { Color32::from_black_alpha(200) };
+            for (w, col) in [(3.5, halo), (1.2, ink)] {
+                painter.line_segment([c - vec2(12.0, 0.0), c + vec2(12.0, 0.0)], EStroke::new(w, col));
+                painter.line_segment([c - vec2(0.0, 12.0), c + vec2(0.0, 12.0)], EStroke::new(w, col));
             }
-            painter.circle_stroke(c, 6.0, EStroke::new(1.6, ACCENT));
+        }
+
+        // Aro del ratón/trackpad con pluma o rotulador (sustituye la cruz del sistema)
+        if self.pen_pos.is_none() && matches!(self.tool, Tool::Pen | Tool::Highlighter) && response.hovered() {
+            if let Some(p) = pointer {
+                let r = if self.tool == Tool::Highlighter { self.width * 2.5 } else { (self.width / 2.0).max(2.5) };
+                let ring = if self.glass().dark { Color32::from_white_alpha(170) } else { Color32::from_black_alpha(140) };
+                painter.circle_stroke(p, r + 1.5, EStroke::new(1.0, ring));
+                painter.circle_filled(p, 1.5, ring);
+            }
         }
 
         // Cursor del lápiz (el del sistema no se mueve en modo Wacom)
