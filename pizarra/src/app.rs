@@ -131,7 +131,9 @@ pub struct Pizarra {
     touch_drag_start: Option<usize>,
     /// Modo foco: paneles ocultos.
     focus: bool,
-    show_touch_debug: bool,
+    /// Modo debug: mapa de la tableta, lápiz, dedos, palmas, eventos.
+    debug: bool,
+    debug_log: std::collections::VecDeque<(f64, String)>,
 
     textures: HashMap<u64, TextureHandle>,
     file: Option<PathBuf>,
@@ -173,7 +175,8 @@ impl Pizarra {
             pen_last_near: f64::MIN,
             focus: false,
             touch_drag_start: None,
-            show_touch_debug: false,
+            debug: false,
+            debug_log: Default::default(),
             textures: HashMap::new(),
             file: None,
             dirty: false,
@@ -535,11 +538,6 @@ impl Pizarra {
         let ok = self.pen.status() != pen::STATUS_SEARCHING;
         let (txt, dot) = (format!("{pen_txt}  ·  {touch_txt}"), if ok { green } else { Color32::from_gray(150) });
         theme::chip(&painter, pos2(screen.min.x + 14.0, y), &txt, g, Some(dot));
-        if self.show_touch_debug {
-            let raw: String = self.touch.last_raw.iter().take(24).map(|b| format!("{b:02x} ")).collect();
-            y -= 40.0;
-            theme::chip(&painter, pos2(screen.min.x + 14.0, y), &format!("if1: {}", if raw.is_empty() { "—".into() } else { raw }), g, None);
-        }
         if self.ink.show_perf {
             let fps = 1.0 / ctx.input(|i| i.stable_dt).max(1e-3);
             y -= 40.0;
@@ -770,7 +768,162 @@ impl Pizarra {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui.label(egui::RichText::new("Táctil de la tableta").size(12.0).color(g.dim()));
                     ui.add(egui::Slider::new(&mut self.ink.touch_sensitivity, 500.0..=8000.0).logarithmic(true).show_value(false).text("sensibilidad"));
-                    ui.checkbox(&mut self.show_touch_debug, "Ver paquetes táctiles");
+                    ui.checkbox(&mut self.debug, "Modo debug (tecla D)");
+                });
+            });
+    }
+
+    fn dlog(&mut self, now: f64, msg: String) {
+        self.debug_log.push_front((now, msg));
+        self.debug_log.truncate(10);
+    }
+
+    /// Panel del modo debug: mapa de la tableta con dedos, palmas y lápiz,
+    /// más el estado de todo y los últimos eventos.
+    fn debug_panel(&mut self, ctx: &egui::Context, now: f64) {
+        use crate::touch::Kind;
+        let g = self.glass();
+        let green = Color32::from_rgb(48, 209, 88);
+        let amber = Color32::from_rgb(255, 179, 64);
+        let red = Color32::from_rgb(255, 69, 58);
+        let blue = ACCENT;
+        let purple = Color32::from_rgb(191, 90, 242);
+        let mono = |t: String, c: Color32| egui::RichText::new(t).monospace().size(11.5).color(c);
+        let light = |ui: &mut egui::Ui, on: bool, name: &str, c: Color32| {
+            let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+            ui.painter().circle_filled(r.center(), 4.5, if on { c } else { Color32::from_gray(90) });
+            ui.label(egui::RichText::new(name).size(11.5).color(if on { g.fg() } else { g.dim() }));
+        };
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("debug-panel"))
+            .pivot(Align2::LEFT_BOTTOM)
+            .fixed_pos(pos2(screen.min.x + 14.0, screen.max.y - 60.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                g.frame().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                    ui.set_width(380.0);
+                    ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Debug de la tableta").size(14.0).strong().color(g.fg()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(egui::RichText::new("D para cerrar").size(11.0).color(g.dim()));
+                        });
+                    });
+
+                    // --- Mapa de la superficie (proporción real 1,6:1)
+                    let (map, _) = ui.allocate_exact_size(vec2(380.0, 380.0 / 1.6), Sense::hover());
+                    let p = ui.painter().with_clip_rect(map);
+                    p.rect_filled(map, 8.0, Color32::from_rgba_unmultiplied(20, 22, 28, 230));
+                    // Franja donde se apoya la mano.
+                    let m = self.ink.palm_margin;
+                    let zone = Color32::from_rgba_unmultiplied(255, 69, 58, 28);
+                    if self.ink.palm_side != touch::PalmSide::Off {
+                        p.rect_filled(Rect::from_min_max(pos2(map.min.x, map.max.y - m * map.height()), map.max), 0.0, zone);
+                        let side = if self.ink.palm_side == touch::PalmSide::Right {
+                            Rect::from_min_max(pos2(map.max.x - m * map.width(), map.min.y), map.max)
+                        } else {
+                            Rect::from_min_max(map.min, pos2(map.min.x + m * map.width(), map.max.y))
+                        };
+                        p.rect_filled(side, 0.0, zone);
+                    }
+                    let at = |x: f32, y: f32| pos2(map.min.x + x * map.width(), map.min.y + y * map.height());
+                    let font = egui::FontId::monospace(10.0);
+                    for d in &self.touch.debug {
+                        let col = match d.kind {
+                            Kind::Active => green,
+                            Kind::Resting => amber,
+                            Kind::Palm => red,
+                        };
+                        let c = at(d.c.x, d.c.y);
+                        // Tamaño del contacto (unidades de la tableta ≈ 2,3 px en el mapa).
+                        let r = vec2(d.c.w as f32, d.c.h as f32) * 2.3;
+                        p.add(egui::epaint::EllipseShape { center: c, radius: r, fill: col.gamma_multiply(0.35), stroke: EStroke::new(1.5, col), angle: 0.0 });
+                        p.text(c + vec2(r.x + 4.0, -6.0), Align2::LEFT_CENTER, format!("#{} {}×{}", d.slot, d.c.w, d.c.h), font.clone(), col);
+                    }
+                    if let Some(s) = self.pen.last.filter(|s| s.in_range) {
+                        let c = at(s.x, s.y);
+                        let col = if s.eraser { purple } else { blue };
+                        p.line_segment([c - vec2(7.0, 0.0), c + vec2(7.0, 0.0)], EStroke::new(1.5, col));
+                        p.line_segment([c - vec2(0.0, 7.0), c + vec2(0.0, 7.0)], EStroke::new(1.5, col));
+                        if s.tip {
+                            p.circle_stroke(c, 4.0 + 16.0 * s.pressure, EStroke::new(2.0, col));
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        light(ui, true, "dedo activo", green);
+                        light(ui, true, "dedo quieto (ignorado)", amber);
+                        light(ui, true, "palma", red);
+                        light(ui, true, "lápiz", blue);
+                    });
+                    ui.add_space(4.0);
+
+                    // --- Lápiz
+                    let pen_state = match (self.pen.status(), self.pen.last) {
+                        (pen::STATUS_SEARCHING, _) => "sin conectar".to_owned(),
+                        (_, Some(s)) if s.tip => "tocando".to_owned(),
+                        (_, Some(s)) if s.in_range => "cerca".to_owned(),
+                        _ => "lejos".to_owned(),
+                    };
+                    ui.label(egui::RichText::new(format!("Lápiz · {pen_state}")).size(12.5).strong().color(g.fg()));
+                    if let Some(s) = self.pen.last {
+                        ui.horizontal(|ui| {
+                            ui.label(mono(format!("x {:5.0}  y {:5.0}", s.x * pen::MAX_X, s.y * pen::MAX_Y), g.fg()));
+                            let (r, _) = ui.allocate_exact_size(vec2(110.0, 10.0), Sense::hover());
+                            ui.painter().rect_filled(r, 3.0, Color32::from_gray(70));
+                            ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * s.pressure, r.height())), 3.0, blue);
+                            ui.label(mono(format!("{:4.0}/1023", s.pressure * pen::MAX_PRESSURE), g.fg()));
+                        });
+                        ui.horizontal(|ui| {
+                            light(ui, s.tip, "punta", blue);
+                            light(ui, s.eraser && s.in_range, "goma", purple);
+                            light(ui, s.button1, "botón 1 (mover)", green);
+                            light(ui, s.button2, "botón 2 (borrar)", red);
+                        });
+                    }
+                    ui.add_space(4.0);
+
+                    // --- Táctil
+                    let (mut act, mut rest, mut palm) = (0, 0, 0);
+                    for d in &self.touch.debug {
+                        match d.kind {
+                            Kind::Active => act += 1,
+                            Kind::Resting => rest += 1,
+                            Kind::Palm => palm += 1,
+                        }
+                    }
+                    ui.label(egui::RichText::new(format!("Táctil · {}", self.touch.mode)).size(12.5).strong().color(g.fg()));
+                    ui.label(mono(format!("{act} activos · {rest} quietos · {palm} palmas · {} paquetes", self.touch.packets), g.fg()));
+                    for d in &self.touch.debug {
+                        let k = match d.kind {
+                            Kind::Active => "activo",
+                            Kind::Resting => "quieto",
+                            Kind::Palm => "palma ",
+                        };
+                        ui.label(mono(
+                            format!("#{} {k}  x {:4.0} y {:4.0}  {}×{}  recorrido {:.3}", d.slot, d.c.x * 4096.0, d.c.y * 4096.0, d.c.w, d.c.h, d.path),
+                            g.dim(),
+                        ));
+                    }
+                    let raw: String = self.touch.last_raw.iter().take(26).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+                    ui.label(mono(format!("if1: {}", if raw.is_empty() { "—" } else { &raw }), g.dim()));
+                    if !self.touch.unknown.is_empty() {
+                        ui.label(egui::RichText::new("Paquetes desconocidos (¿botones?)").size(12.0).color(amber));
+                        for (_, d) in &self.touch.unknown {
+                            let h: String = d.iter().take(16).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+                            ui.label(mono(h, amber));
+                        }
+                    }
+                    ui.add_space(4.0);
+
+                    // --- Eventos
+                    ui.label(egui::RichText::new("Últimos eventos").size(12.5).strong().color(g.fg()));
+                    if self.debug_log.is_empty() {
+                        ui.label(mono("—".into(), g.dim()));
+                    }
+                    for (t, m) in &self.debug_log {
+                        ui.label(mono(format!("{:5.1}s  {m}", now - t), g.dim()));
+                    }
                 });
             });
     }
@@ -1001,6 +1154,9 @@ impl Pizarra {
                 continue; // con 3 dedos se está moviendo la selección
             }
             let a = self.ink.gestures.action(*e);
+            if self.debug {
+                self.dlog(now, format!("{e:?} → {}", a.label()));
+            }
             self.run_action(&ctx, a, now);
         }
         if g.pan != Vec2::ZERO {
@@ -1516,6 +1672,9 @@ impl Pizarra {
         if cmd && pressed(Key::Z) {
             if shift { self.redo() } else { self.undo() }
         }
+        if !cmd && pressed(Key::D) {
+            self.debug = !self.debug;
+        }
         if !cmd {
             for t in Tool::ALL {
                 if pressed(t.key()) {
@@ -1576,6 +1735,21 @@ impl eframe::App for Pizarra {
         for s in samples {
             let pos = pen::map_to(target, self.ink.keep_aspect, s.x, s.y);
             let was_in_range = self.pen_prev.is_some_and(|p| p.in_range);
+            if self.debug {
+                let t = ctx.input(|i| i.time);
+                let p = self.pen_prev.unwrap_or(PenSample { in_range: false, tip: false, eraser: false, button1: false, button2: false, ..s });
+                for (now_on, was_on, name) in [
+                    (s.in_range, p.in_range, "lápiz cerca"),
+                    (s.tip, p.tip, "punta apoyada"),
+                    (s.eraser && s.in_range, p.eraser && p.in_range, "goma"),
+                    (s.button1, p.button1, "botón 1 del lápiz"),
+                    (s.button2, p.button2, "botón 2 del lápiz"),
+                ] {
+                    if now_on != was_on {
+                        self.dlog(t, format!("{name}: {}", if now_on { "sí" } else { "no" }));
+                    }
+                }
+            }
             if s.in_range {
                 // Botón 1 del lápiz: mover el lienzo.
                 if s.button1 {
@@ -1626,6 +1800,10 @@ impl eframe::App for Pizarra {
         self.handle_global_input(&ctx, now, center, view_w);
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas(ui, now));
         self.floating_ui(&ctx, now, center, view_w);
+        if self.debug {
+            self.debug_panel(&ctx, now);
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
 
         self.autosave(now);
         self.last_frame_t = now;

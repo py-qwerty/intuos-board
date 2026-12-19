@@ -97,6 +97,26 @@ const TAP_MAX_MOVE: f32 = 0.03;
 /// recorre el que más se mueve (la yema que descansa apenas se mueve).
 const ACTIVE_RATIO: f32 = 0.4;
 
+/// Cómo se ha clasificado un contacto (para el modo debug).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// Dedo que manda en el gesto.
+    Active,
+    /// Dedo que apenas se mueve (yema de la mano apoyada): se ignora.
+    Resting,
+    /// Palma, canto de la mano o muñeca: se ignora.
+    Palm,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DebugContact {
+    pub slot: u8,
+    pub c: Contact,
+    pub kind: Kind,
+    /// Recorrido desde que se apoyó (fracción de la tableta).
+    pub path: f32,
+}
+
 /// Historia de un contacto desde que se apoya.
 struct Track {
     t0: Instant,
@@ -146,6 +166,16 @@ pub struct TouchPad {
     pub palm: PalmFilter,
     /// Palmas apoyadas ahora mismo (para mostrarlo).
     pub palm_count: usize,
+    /// Dedos activos en el último paquete.
+    last_active: Vec<u8>,
+    /// Todos los contactos del último paquete, ya clasificados (modo debug).
+    pub debug: Vec<DebugContact>,
+    /// Paquetes que no son de dedos ni la máscara 0x81 (botones de la tableta…).
+    pub unknown: std::collections::VecDeque<(Instant, Vec<u8>)>,
+    /// Paquetes recibidos.
+    pub packets: u64,
+    /// Modo actual: "mover/zoom", "gesto 3-4 dedos" o "—".
+    pub mode: &'static str,
     /// Paso de deslizar (fracción de la tableta).
     pub swipe_step: f32,
     pub last_raw: Vec<u8>,
@@ -160,7 +190,7 @@ impl TouchPad {
         let status = Arc::new(AtomicU8::new(STATUS_SEARCHING));
         let st = status.clone();
         thread::spawn(move || reader_loop(tx, st, ctx));
-        Self { rx, status, prev: BTreeMap::new(), session: Session::default(), tracks: BTreeMap::new(), tap_count: 0, tap_broken: false, multi_enabled: false, palms: Default::default(), palm: PalmFilter::default(), palm_count: 0, swipe_step: 0.12, last_raw: Vec::new(), fingers: 0, sensitivity: 2400.0 }
+        Self { rx, status, prev: BTreeMap::new(), session: Session::default(), tracks: BTreeMap::new(), tap_count: 0, tap_broken: false, multi_enabled: false, palms: Default::default(), palm: PalmFilter::default(), palm_count: 0, last_active: Vec::new(), debug: Vec::new(), unknown: Default::default(), packets: 0, mode: "—", swipe_step: 0.12, last_raw: Vec::new(), fingers: 0, sensitivity: 2400.0 }
     }
 
     pub fn status(&self) -> u8 {
@@ -178,11 +208,39 @@ impl TouchPad {
         let mut g = Gesture { zoom: 1.0, ..Default::default() };
         while let Ok(frame) = self.rx.try_recv() {
             if !frame.raw.is_empty() {
+                self.packets += 1;
+                if is_unknown(&frame.raw) {
+                    self.unknown.push_front((frame.t, frame.raw.clone()));
+                    self.unknown.truncate(6);
+                }
                 self.last_raw = frame.raw;
             }
-            let now = self.reject_palms(frame.contacts);
+            let all = frame.contacts;
+            let now = self.reject_palms(all.clone());
             self.fingers = now.len();
+            self.last_active = now.keys().copied().collect();
             self.step(&now, frame.t, ignore, &mut g);
+            self.mode = match self.session.multi {
+                _ if now.is_empty() => "—",
+                Some(true) => "gesto de 3-4 dedos",
+                _ if ignore => "ignorado (lápiz cerca)",
+                _ => "mover / zoom",
+            };
+            self.debug = all
+                .iter()
+                .map(|(k, c)| DebugContact {
+                    slot: *k,
+                    c: *c,
+                    kind: if self.palms.contains(k) {
+                        Kind::Palm
+                    } else if self.last_active.contains(k) {
+                        Kind::Active
+                    } else {
+                        Kind::Resting
+                    },
+                    path: self.tracks.get(k).map_or(0.0, |t| t.path),
+                })
+                .collect();
             self.prev = now;
         }
         g
@@ -251,6 +309,11 @@ impl TouchPad {
             .filter(|(_, p)| maxp < 0.02 || *p >= ACTIVE_RATIO * maxp)
             .map(|(k, _)| *k)
             .collect();
+        self.last_active = if active.len() > 2 && self.session.multi != Some(true) && !(self.session.multi.is_none() && self.multi_enabled) {
+            active[..2].to_vec()
+        } else {
+            active.clone()
+        };
         if self.session.multi.is_none() && maxp > 0.04 {
             self.session.multi = Some(self.multi_enabled && active.len() >= 3);
         }
@@ -346,6 +409,18 @@ impl TouchPad {
         fingers
     }
 
+}
+
+/// ¿Paquete con algo que no sea un dedo ni la máscara 0x81? (p. ej. botones)
+fn is_unknown(data: &[u8]) -> bool {
+    if data.first() != Some(&0x02) {
+        return true;
+    }
+    let count = (data.get(1).copied().unwrap_or(0) & 0x07) as usize;
+    (0..count).any(|i| {
+        let o = 2 + 8 * i;
+        data.get(o).is_some_and(|&id| !(2..=17).contains(&id) && id != 0x81)
+    })
 }
 
 /// Distancia física (corrigiendo que Y es más corto que X).
@@ -471,6 +546,11 @@ mod tests {
             palms: Default::default(),
             palm: PalmFilter { side: PalmSide::Off, ..Default::default() },
             palm_count: 0,
+            last_active: Vec::new(),
+            debug: Vec::new(),
+            unknown: Default::default(),
+            packets: 0,
+            mode: "—",
             swipe_step: 0.12,
             last_raw: Vec::new(),
             fingers: 0,
@@ -642,6 +722,11 @@ mod replay {
             palms: Default::default(),
             palm: PalmFilter::default(),
             palm_count: 0,
+            last_active: Vec::new(),
+            debug: Vec::new(),
+            unknown: Default::default(),
+            packets: 0,
+            mode: "—",
             swipe_step: 0.12,
             last_raw: Vec::new(),
             fingers: 0,
