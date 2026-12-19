@@ -2835,6 +2835,7 @@ dependencies = [
  "base64",
  "dirs",
  "eframe",
+ "flate2",
  "hidapi",
  "image",
  "lopdf",

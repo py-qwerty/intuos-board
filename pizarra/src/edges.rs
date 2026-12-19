@@ -253,7 +253,7 @@ fn outline(n: &Node) -> Vec<Pos2> {
     let r = n.rect();
     match n.kind {
         // Cajas (y los iconos y las notas, que se tratan como su caja).
-        NodeKind::Rect | NodeKind::Zone | NodeKind::Icon(_) | NodeKind::Note => vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()],
+        NodeKind::Rect | NodeKind::Zone | NodeKind::Icon(_) | NodeKind::PackIcon | NodeKind::Note => vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()],
         // El resto: la primera polilínea de su dibujo es la silueta.
         _ => nodes::node_paths(n).into_iter().next().map(|p| p.pts).unwrap_or_default(),
     }
@@ -291,7 +291,7 @@ pub fn anchor_pos(n: &Node, side: Side) -> Pos2 {
     let base = n.anchor(side);
     match (n.kind, side) {
         (_, Side::Center) => base,
-        (NodeKind::Icon(_), Side::Bottom) => n.label_bounds().map_or(base, |l| pos2(base.x, l.max.y + 2.0)),
+        (k, Side::Bottom) if k.is_icon_like() => n.label_bounds().map_or(base, |l| pos2(base.x, l.max.y + 2.0)),
         (NodeKind::Cloud, _) | (NodeKind::Document, Side::Bottom) => {
             // Desde un pelín fuera de la caja hacia el centro: el primer
             // corte con la silueta es el punto del borde.
@@ -1178,6 +1178,14 @@ mod tests {
         assert!(!icon.text.is_empty());
         assert!(anchor_pos(&icon, Side::Bottom).y > icon.rect().max.y + icon.text_size);
         assert_eq!(anchor_pos(&icon, Side::Top), icon.rect().center_top());
+        // Un icono importado (AWS, Azure…) se comporta igual, y su nombre
+        // cuenta como obstáculo para los conectores en codo.
+        let pack = Node::new_pack(3, "AWS/eks.svg", "Amazon Elastic Kubernetes Service", pos2(0.0, 0.0), [0, 0, 0, 255]);
+        let label = pack.label_bounds().unwrap();
+        assert_eq!(anchor_pos(&pack, Side::Bottom), pos2(0.0, label.max.y + 2.0));
+        assert_eq!(anchor_pos(&pack, Side::Top), pack.rect().center_top());
+        assert!(obstacle(&pack).contains_rect(label));
+        assert_eq!(outline(&pack).len(), 4, "se recorta contra su caja");
     }
 
     #[test]

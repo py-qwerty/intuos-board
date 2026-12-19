@@ -21,10 +21,6 @@
 //! del módulo usan uno global apuntando a la carpeta del usuario; los tests
 //! crean el suyo sobre una carpeta temporal.
 
-// API pública pensada para el panel de «Figuras»: hasta que la interfaz la
-// conecte, casi todo el módulo figura como código sin usar.
-#![allow(dead_code)]
-
 use eframe::egui;
 use resvg::{tiny_skia, usvg};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -61,12 +57,14 @@ pub struct ImportReport {
     /// Nombre del paquete creado (carpeta dentro de `Iconos`).
     pub pack: String,
     /// Carpeta donde han quedado los iconos.
+    #[allow(dead_code)] // Informativo: la interfaz solo enseña el total.
     pub dest: PathBuf,
     /// Ficheros SVG copiados.
     pub svg: usize,
     /// Ficheros PNG copiados (solo los que no tienen un SVG equivalente).
     pub png: usize,
     /// Iconos descartados: PNG duplicados de un SVG, ficheros enormes o ilegibles.
+    #[allow(dead_code)] // Informativo: la interfaz solo enseña el total.
     pub skipped: usize,
     /// `true` si ya existía un paquete con ese nombre y se ha sustituido.
     pub replaced: bool,
@@ -131,11 +129,13 @@ fn global() -> MutexGuard<'static, IconPacks> {
 
 /// Importa un `.zip` o una carpeta de iconos. El nombre del paquete sale del
 /// nombre del fichero (ver `pack_name`).
+#[allow(dead_code)] // La interfaz no lo usa (todavía).
 pub fn import_path(path: &Path) -> Result<ImportReport, String> {
     global().import(path, None)
 }
 
 /// Igual que `import_path`, pero eligiendo el nombre del paquete.
+#[allow(dead_code)] // La interfaz no lo usa (todavía).
 pub fn import_path_as(path: &Path, pack: &str) -> Result<ImportReport, String> {
     global().import(path, Some(pack))
 }
@@ -155,11 +155,13 @@ pub fn reload() -> Arc<Vec<PackIcon>> {
 }
 
 /// Nombres de los paquetes instalados.
+#[allow(dead_code)] // La interfaz no lo usa (todavía).
 pub fn packs() -> Vec<String> {
     global().packs()
 }
 
 /// Borra un paquete importado (solo la copia de `Iconos`, no la descarga original).
+#[allow(dead_code)] // La interfaz no lo usa (todavía).
 pub fn remove_pack(pack: &str) -> Result<(), String> {
     global().remove_pack(pack)
 }
@@ -167,11 +169,13 @@ pub fn remove_pack(pack: &str) -> Result<(), String> {
 /// Busca iconos: todas las palabras de `query` tienen que aparecer. Los mejores
 /// primero; como mucho `limit` resultados. Con la consulta vacía devuelve los
 /// primeros del catálogo.
+#[allow(dead_code)] // La interfaz no lo usa (todavía).
 pub fn search(query: &str, limit: usize) -> Vec<PackIcon> {
     global().search(query, limit)
 }
 
 /// Datos de un icono por su `id`.
+#[allow(dead_code)] // La interfaz no lo usa (todavía).
 pub fn get(id: &str) -> Option<PackIcon> {
     global().get(id)
 }
@@ -232,6 +236,7 @@ impl IconPacks {
         icons
     }
 
+    #[allow(dead_code)] // La interfaz no lo usa (todavía).
     pub fn packs(&mut self) -> Vec<String> {
         let mut v: Vec<String> = self.scan().iter().map(|i| i.pack.clone()).collect();
         v.dedup(); // el catálogo ya viene ordenado por paquete
@@ -256,6 +261,7 @@ impl IconPacks {
         Ok(())
     }
 
+    #[allow(dead_code)] // La interfaz no lo usa (todavía).
     pub fn search(&mut self, query: &str, limit: usize) -> Vec<PackIcon> {
         let cat = self.scan();
         search_in(&cat, query, limit).into_iter().map(|i| cat[i].clone()).collect()

@@ -27,7 +27,7 @@ const HANDLE_GRAB: f32 = 9.0;
 
 /// Una entrada del panel: qué figura crea y con qué texto y color nace.
 #[derive(Clone)]
-struct Preset {
+pub(super) struct Preset {
     kind: NodeKind,
     name: &'static str,
     /// Texto inicial (`None`: el que ponga `Node::new`).
@@ -109,6 +109,42 @@ impl Preset {
     }
 }
 
+/// Lo que se puede sacar del panel: una figura propia (`Preset`) o un icono
+/// de un paquete importado (ver `packs_ui.rs`).
+#[derive(Clone)]
+pub(super) enum Entry {
+    Preset(Preset),
+    /// `id` es el `PackIcon::id` y `name`, su nombre oficial (la etiqueta).
+    Pack { id: String, name: String },
+}
+
+impl Entry {
+    /// La figura que crea, centrada en `center`.
+    fn build(&self, id: u64, center: Pos2, color: [u8; 4]) -> Node {
+        match self {
+            Entry::Preset(p) => p.build(id, center, color),
+            Entry::Pack { id: pack, name } => Node::new_pack(id, pack, name, center, color),
+        }
+    }
+
+    fn kind(&self) -> NodeKind {
+        match self {
+            Entry::Preset(p) => p.kind,
+            Entry::Pack { .. } => NodeKind::PackIcon,
+        }
+    }
+}
+
+/// Las figuras propias que casan con la búsqueda (`query` ya pasada por
+/// `fold`), por grupos y sin los grupos que se quedan vacíos.
+fn search_presets(query: &str) -> Vec<(&'static str, Vec<Preset>)> {
+    catalog()
+        .into_iter()
+        .map(|(group, entries)| (group, entries.into_iter().filter(|p| p.matches(group, query)).collect::<Vec<_>>()))
+        .filter(|(_, entries)| !entries.is_empty())
+        .collect()
+}
+
 /// Qué se está haciendo con la figura agarrada.
 enum NodeDragKind {
     /// Moverla. `carried` son los índices de lo que va con ella: lo escrito
@@ -144,7 +180,7 @@ pub(super) struct NodesUi {
     /// Guías de alineación del arrastre en curso.
     guides: Vec<Guide>,
     /// Entrada del panel que se está arrastrando hacia el lienzo.
-    palette_drag: Option<Preset>,
+    palette_drag: Option<Entry>,
     /// Se está arrastrando un deslizador (o el selector de color) de las
     /// propiedades: todo el gesto es UN solo paso de deshacer.
     props_gesture: bool,
@@ -275,7 +311,7 @@ impl Pizarra {
 
     /// Crea la figura de `preset` centrada en `center` (mundo), la deja
     /// seleccionada y pasa a la herramienta «Mover» para poder ajustarla ya.
-    fn add_node(&mut self, preset: &Preset, center: Pos2) {
+    fn add_node(&mut self, preset: &Entry, center: Pos2) {
         self.set_tool(Tool::Select); // también cierra el texto que hubiera a medias
         self.checkpoint();
         let id = self.doc.new_id();
@@ -440,13 +476,16 @@ impl Pizarra {
                     ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
                     // --- Borde (y texto)
                     ui.horizontal(|ui| {
-                        label(ui, if n.is_note() { "Tinta" } else { "Borde" });
+                        // Un icono importado no tiene borde (va a todo color):
+                        // el color es solo el de su etiqueta.
+                        let pack = n.kind == NodeKind::PackIcon;
+                        label(ui, if n.is_note() { "Tinta" } else if pack { "Texto" } else { "Borde" });
                         for c in PALETTE {
                             if theme::swatch(ui, c, n.stroke[..3] == c.to_array()[..3], g.dark).clicked() {
                                 self.set_node_stroke(i, c.to_array());
                             }
                         }
-                        if !n.is_note() {
+                        if !n.is_note() && !pack {
                             if let Some(a) = percent(ui, n.stroke[3], 10, "Opacidad del borde (el texto siempre se ve entero)") {
                                 self.edit_selected_node_smooth(|n| n.stroke[3] = a);
                             }
@@ -539,7 +578,7 @@ impl Pizarra {
             let c = self.color;
             [c.r(), c.g(), c.b(), 255]
         };
-        let mut clicked: Option<Preset> = None;
+        let mut clicked: Option<Entry> = None;
         let mut close = false;
         let panel = egui::Area::new(egui::Id::unique("nodes-panel"))
             .fixed_pos(pos2(screen.min.x + PANEL_X, screen.min.y + PANEL_TOP))
@@ -556,16 +595,16 @@ impl Pizarra {
                             }
                         });
                     });
-                    ui.add(egui::TextEdit::singleline(&mut self.nodes.search).hint_text("Buscar: servidor, dmz, nube…").desired_width(f32::INFINITY));
+                    self.packs_header(ui, g);
+                    ui.add(egui::TextEdit::singleline(&mut self.nodes.search).hint_text("Buscar: servidor, dmz, eks, s3…").desired_width(f32::INFINITY));
                     ui.add_space(4.0);
-                    let query = fold(self.nodes.search.trim());
+                    // El mismo buscador vale para las figuras propias y para
+                    // los iconos importados.
+                    let raw = self.nodes.search.trim().to_owned();
+                    let query = fold(&raw);
                     let mut found = false;
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        for (group, entries) in catalog() {
-                            let shown: Vec<&Preset> = entries.iter().filter(|p| p.matches(group, &query)).collect();
-                            if shown.is_empty() {
-                                continue;
-                            }
+                        for (group, shown) in search_presets(&query) {
                             found = true;
                             ui.add_space(6.0);
                             ui.label(egui::RichText::new(group).size(11.5).strong().color(g.dim()));
@@ -574,17 +613,26 @@ impl Pizarra {
                             for row in shown.chunks(3) {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
-                                    for &preset in row {
+                                    for preset in row {
                                         let resp = palette_tile(ui, preset, g);
                                         if resp.clicked() {
-                                            clicked = Some(preset.clone());
+                                            clicked = Some(Entry::Preset(preset.clone()));
                                         }
                                         if resp.drag_started() {
-                                            self.nodes.palette_drag = Some(preset.clone());
+                                            self.nodes.palette_drag = Some(Entry::Preset(preset.clone()));
                                         }
                                     }
                                 });
                             }
+                        }
+                        // Después de las propias, los iconos importados.
+                        let pick = self.packs_list(ui, g, &raw);
+                        found |= pick.found || raw.is_empty();
+                        if pick.clicked.is_some() {
+                            clicked = pick.clicked;
+                        }
+                        if pick.drag.is_some() {
+                            self.nodes.palette_drag = pick.drag;
                         }
                         if !found {
                             ui.add_space(20.0);
@@ -617,12 +665,17 @@ impl Pizarra {
             if let Some(p) = pointer {
                 let mut painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("node-ghost")));
                 // A su tamaño real en el lienzo, para ver cuánto va a ocupar.
-                let size = preset.kind.default_size() * self.zoom;
+                let size = preset.kind().default_size() * self.zoom;
                 let mut n = preset.build(0, p, ink);
                 n.set_rect(Rect::from_center_size(p, size));
                 n.line_width *= self.zoom;
                 painter.set_opacity(0.6);
                 paint_paths(&painter, &nodes::node_paths(&n), |q| q, 1.0);
+                if n.kind == NodeKind::PackIcon {
+                    let sq = n.icon_square();
+                    let tex = self.pack_texture(ctx, n.pack.as_deref(), sq.width());
+                    super::packs_ui::paint_pack_art(&painter, tex.as_ref(), sq);
+                }
             }
             ctx.set_cursor_icon(CursorIcon::Grabbing);
             ctx.request_repaint();
@@ -648,6 +701,14 @@ impl Pizarra {
             return;
         }
         paint_paths(painter, &nodes::node_paths(n), |p| self.to_screen(origin, p), self.zoom);
+        if n.kind == NodeKind::PackIcon {
+            // Icono importado: su textura a todo color (sin teñir), del tamaño
+            // que ocupa ahora mismo en pantalla para que se vea nítido. Si
+            // falta el fichero o aún no está lista, el recuadro «?».
+            let sq = self.world_rect_to_screen(origin, n.icon_square());
+            let tex = self.pack_texture(painter.ctx(), n.pack.as_deref(), sq.width());
+            super::packs_ui::paint_pack_art(painter, tex.as_ref(), sq);
+        }
         if hide_text || n.text.is_empty() || n.text_size * self.zoom < 2.5 {
             return;
         }
@@ -992,6 +1053,8 @@ mod tests {
             for (g, entries) in &all {
                 names.extend(entries.iter().filter(|p| p.matches(g, &q)).map(|p| p.name));
             }
+            // La versión que usa el panel da lo mismo, ya agrupado.
+            assert_eq!(search_presets(&q).iter().map(|(_, e)| e.len()).sum::<usize>(), names.len());
             names
         };
         assert!(find("ROMBO").contains(&"Rombo"));
@@ -1000,6 +1063,53 @@ mod tests {
         assert_eq!(find("zonas").len(), 6, "por nombre de grupo");
         assert!(find("xyzzy").is_empty());
         assert_eq!(find("").len(), all.iter().map(|(_, e)| e.len()).sum::<usize>());
+    }
+
+    /// El buscador del panel junta las figuras propias y los iconos de los
+    /// paquetes importados (aquí, uno fabricado: los oficiales no se pueden
+    /// meter en el repositorio).
+    #[test]
+    fn one_search_finds_built_in_figures_and_imported_icons() {
+        use crate::iconpacks::{self, IconPacks};
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("Icon-package_01302026");
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#f90"/></svg>"##;
+        for rel in [
+            "Arch_Containers/64/Arch_Amazon-Elastic-Kubernetes-Service_64.svg",
+            "Arch_Storage/64/Arch_Amazon-Simple-Storage-Service_64.svg",
+            "Arch_Database/64/Arch_Amazon-Aurora_64.svg",
+        ] {
+            let p = src.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, svg).unwrap();
+        }
+        let mut lib = IconPacks::new(tmp.path().join("Iconos"));
+        lib.import(&src, Some("AWS")).unwrap();
+        let packs = lib.scan();
+        // Lo mismo que hace el panel con lo escrito en el buscador.
+        let find = |typed: &str| -> (Vec<&'static str>, Vec<String>) {
+            let own = search_presets(&fold(typed.trim())).into_iter().flat_map(|(_, e)| e).map(|p| p.name).collect();
+            let imported = iconpacks::search_in(&packs, typed.trim(), super::super::packs_ui::SEARCH_LIMIT).into_iter().map(|i| packs[i].name.clone()).collect();
+            (own, imported)
+        };
+        // Una palabra que está en los dos sitios: salen los dos.
+        let (own, imported) = find("database");
+        assert!(own.contains(&"Cilindro"), "{own:?}");
+        assert_eq!(imported, vec!["Amazon Aurora"]);
+        // Siglas de un servicio: solo el icono importado.
+        let (own, imported) = find("EKS");
+        assert!(own.is_empty());
+        assert_eq!(imported, vec!["Amazon Elastic Kubernetes Service"]);
+        assert_eq!(find("s3").1, vec!["Amazon Simple Storage Service"]);
+        // Una figura propia: solo ella.
+        let (own, imported) = find("rombo");
+        assert_eq!((own, imported.len()), (vec!["Rombo"], 0));
+        assert_eq!(find("xyzzy"), (vec![], vec![]));
+        // Lo encontrado se coloca como una figura más, con su nombre oficial.
+        let hit = &packs[iconpacks::search_in(&packs, "eks", 1)[0]];
+        let n = Entry::Pack { id: hit.id.clone(), name: hit.name.clone() }.build(7, pos2(50.0, 50.0), [1, 2, 3, 255]);
+        assert_eq!((n.kind, n.pack.as_deref(), n.text.as_str()), (NodeKind::PackIcon, Some(hit.id.as_str()), "Amazon Elastic Kubernetes Service"));
+        assert_eq!((n.rect().center(), n.rect().size(), n.stroke), (pos2(50.0, 50.0), vec2(72.0, 72.0), [1, 2, 3, 255]));
     }
 
     #[test]

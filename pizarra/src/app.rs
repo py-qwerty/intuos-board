@@ -21,6 +21,7 @@ use std::sync::Arc;
 mod shapes_ui;
 mod buttons_ui;
 mod nodes_ui;
+mod packs_ui;
 mod edges_ui;
 
 const PALETTE: [Color32; 7] = [
@@ -156,6 +157,8 @@ pub struct Pizarra {
     shapes: shapes_ui::ShapesUi,
     /// Figuras de diagrama: panel, arrastre y edición (ver `app/nodes_ui.rs`).
     nodes: nodes_ui::NodesUi,
+    /// Iconos importados (AWS, Azure…): catálogo y texturas (ver `app/packs_ui.rs`).
+    packs: packs_ui::PacksUi,
     /// Conectores entre figuras: arrastre y edición (ver `app/edges_ui.rs`).
     edges: edges_ui::EdgesUi,
     ink: InkSettings,
@@ -235,6 +238,7 @@ impl Pizarra {
             builder: None,
             shapes: Default::default(),
             nodes: Default::default(),
+            packs: Default::default(),
             edges: Default::default(),
             ink: InkSettings::load(),
             last_frame_t: 0.0,
@@ -620,6 +624,7 @@ impl Pizarra {
             });
 
         // Figuras de diagrama: panel lateral y propiedades de la seleccionada.
+        self.packs_tick();
         self.nodes_panel(ctx);
         self.node_props(ctx);
         self.edge_props(ctx);

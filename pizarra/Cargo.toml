@@ -18,6 +18,9 @@ lopdf = { version = "0.48.0", default-features = false }
 resvg = { version = "0.51.0", default-features = false }
 # Solo descomprimir (deflate): es lo que usan los .zip de iconos.
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Comprimir (zlib) los iconos que el PDF lleva como imagen con transparencia.
+# Es la misma versión que ya usa `zip` por dentro: no añade peso.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 
 # Dibujar las páginas de un PDF con el motor nativo de macOS (Quartz).
 # Son las mismas versiones que ya trae eframe/winit, así que no añaden peso.

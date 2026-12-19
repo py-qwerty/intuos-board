@@ -38,6 +38,10 @@ pub enum NodeKind {
     Zone,
     /// Icono de la biblioteca (`icons.rs`) con su etiqueta debajo.
     Icon(IconKind),
+    /// Icono de un paquete importado (AWS, Azure…; ver `iconpacks.rs`). Cuál
+    /// es lo dice `Node::pack`: aquí no cabe un texto porque `NodeKind` se
+    /// copia tal cual (`Copy`) por todo el programa.
+    PackIcon,
 }
 
 /// Una figura del diagrama.
@@ -67,6 +71,12 @@ pub struct Node {
     /// torcidas, ±2°, como pegadas a mano). Se guarda para que no "baile".
     #[serde(default)]
     pub tilt: f32,
+    /// Solo en `NodeKind::PackIcon`: el identificador del icono importado
+    /// (`PackIcon::id`, p. ej. `"AWS/…/Arch_Amazon-EKS_64.svg"`). Si ese
+    /// fichero ya no existe (paquete borrado, proyecto abierto en otro
+    /// equipo) se pinta un recuadro con un «?» y la etiqueta se conserva.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<String>,
 }
 
 fn default_text_size() -> f32 {
@@ -138,8 +148,15 @@ impl NodeKind {
             NodeKind::Note => vec2(150.0, 150.0),
             NodeKind::Cloud => vec2(180.0, 110.0),
             NodeKind::Zone => vec2(480.0, 300.0),
-            NodeKind::Icon(_) => vec2(72.0, 72.0),
+            NodeKind::Icon(_) | NodeKind::PackIcon => vec2(72.0, 72.0),
         }
+    }
+
+    /// ¿Se comporta como un icono? (Los de la biblioteca propia y los
+    /// importados: dibujo cuadrado con el nombre DEBAJO, que también sirve
+    /// para seleccionarlo y por debajo del cual salen los conectores.)
+    pub fn is_icon_like(self) -> bool {
+        matches!(self, NodeKind::Icon(_) | NodeKind::PackIcon)
     }
 
     pub fn is_zone(self) -> bool {
@@ -162,6 +179,7 @@ impl Node {
             dashed: false,
             line_width: default_line_width(),
             tilt: 0.0,
+            pack: None,
         };
         match kind {
             NodeKind::Zone => {
@@ -185,9 +203,27 @@ impl Node {
                 n.text_size = 13.0;
                 n.text = icons::catalog().iter().find(|i| i.kind == k).map(|i| i.name.to_owned()).unwrap_or_default();
             }
+            NodeKind::PackIcon => n.text_size = 13.0,
             _ => {}
         }
         n
+    }
+
+    /// Icono de un paquete importado: `pack_id` es su `PackIcon::id` y `name`
+    /// su nombre oficial completo, que queda de etiqueta (si es largo se
+    /// parte en dos o tres renglones bajo el icono; se puede editar después).
+    pub fn new_pack(id: u64, pack_id: &str, name: &str, center: Pos2, color: [u8; 4]) -> Self {
+        let mut n = Node::new(id, NodeKind::PackIcon, center, color);
+        n.pack = Some(pack_id.to_owned());
+        n.text = name.to_owned();
+        n
+    }
+
+    /// El mayor cuadrado centrado que cabe en la caja: ahí se dibuja un
+    /// icono, para no deformarlo aunque la caja se estire.
+    pub fn icon_square(&self) -> Rect {
+        let r = self.rect();
+        Rect::from_center_size(r.center(), Vec2::splat(r.width().min(r.height())))
     }
 
     pub fn rect(&self) -> Rect {
@@ -266,7 +302,7 @@ impl Node {
         let r = self.rect();
         let pad = 8.0_f32.min(r.width() / 4.0).min(r.height() / 4.0);
         match self.kind {
-            NodeKind::Icon(_) => {
+            NodeKind::Icon(_) | NodeKind::PackIcon => {
                 let w = (r.width() * 2.4).max(130.0);
                 let top = r.max.y + 4.0;
                 TextArea { rect: Rect::from_min_size(pos2(r.center().x - w / 2.0, top), vec2(w, self.text_size * 1.3)), center_h: true, center_v: false }
@@ -296,7 +332,7 @@ impl Node {
     /// Caja aproximada de la etiqueta de un icono (para seleccionarlo también
     /// por el nombre y para calcular lo que ocupa el dibujo).
     pub fn label_bounds(&self) -> Option<Rect> {
-        if !matches!(self.kind, NodeKind::Icon(_)) || self.text.trim().is_empty() {
+        if !self.kind.is_icon_like() || self.text.trim().is_empty() {
             return None;
         }
         let area = self.text_area().rect;
@@ -547,7 +583,47 @@ pub fn node_paths(n: &Node) -> Vec<PathDraw> {
             out.extend(icon_paths(kind, sq, n.stroke));
             out
         }
+        // Icono importado: aquí solo va su fondo (si tiene relleno). El
+        // dibujo en sí no son polilíneas: en pantalla es una textura y en el
+        // PDF sus propios vectores (o `pack_placeholder_paths` si falta).
+        NodeKind::PackIcon => match n.fill {
+            Some(fill) => vec![PathDraw { pts: round_rect_pts(r.expand(4.0), 8.0), closed: true, fill: Some(fill), stroke: None, width: 0.0, dashed: false, hub: Some(c) }],
+            None => Vec::new(),
+        },
     }
+}
+
+/// Gris neutro del recuadro «?»: se distingue sobre papel claro y oscuro.
+pub const PLACEHOLDER_INK: [u8; 4] = [142, 146, 156, 255];
+
+/// Lo que se pinta en lugar de un icono importado que no está disponible
+/// (paquete borrado, proyecto abierto en otro equipo, o textura que aún se
+/// está preparando): un recuadro a rayas con un «?» dentro del cuadrado `sq`.
+pub fn pack_placeholder_paths(sq: Rect) -> Vec<PathDraw> {
+    let side = sq.width().min(sq.height());
+    let ink = PLACEHOLDER_INK;
+    let at = |x: f32, y: f32| pos2(sq.min.x + x * sq.width(), sq.min.y + y * sq.height());
+    let w = (side * 0.035).max(0.6);
+    let boxr = sq.shrink(side * 0.06);
+    let mut out = vec![PathDraw {
+        pts: round_rect_pts(boxr, side * 0.14),
+        closed: true,
+        fill: Some([ink[0], ink[1], ink[2], 30]),
+        stroke: Some(ink),
+        width: w,
+        dashed: true,
+        hub: Some(sq.center()),
+    }];
+    // El «?»: un gancho (arco de izquierda a abajo pasando por arriba), el
+    // palito y el punto.
+    let mut hook = arc(at(0.5, 0.40), 0.13 * sq.width(), 0.13 * sq.height(), PI, 2.4 * PI, 16);
+    hook.push(at(0.5, 0.62));
+    out.push(PathDraw { pts: hook, closed: false, fill: None, stroke: Some(ink), width: w * 1.6, dashed: false, hub: None });
+    let dot = at(0.5, 0.76);
+    let mut pts = arc(dot, 0.035 * sq.width(), 0.035 * sq.height(), 0.0, TAU, 12);
+    pts.pop();
+    out.push(PathDraw { pts, closed: true, fill: Some(ink), stroke: None, width: 0.0, dashed: false, hub: Some(dot) });
+    out
 }
 
 /// Las primitivas de un icono colocadas en el cuadrado `sq` (mundo, o lo que
@@ -1458,6 +1534,89 @@ mod tests {
         let mut r = Node::new(8, NodeKind::Rect, pos2(0.0, 0.0), [0, 0, 0, 255]);
         r.tilt = 2.0;
         assert_eq!(r.rotation(), 0.0);
+    }
+
+    #[test]
+    fn pack_icon_nodes_survive_a_save_and_load_and_old_files_still_open() {
+        let mut doc = Doc::default();
+        let id = doc.new_id();
+        doc.items.push(Item::Node(Node::new_pack(id, "AWS/Arch_Containers/64/Arch_Amazon-Elastic-Kubernetes-Service_64.svg", "Amazon Elastic Kubernetes Service", pos2(10.0, 20.0), [1, 2, 3, 255])));
+        let id = doc.new_id();
+        doc.items.push(Item::Node(Node::new(id, NodeKind::Rect, pos2(0.0, 0.0), [0, 0, 0, 255])));
+        let json = serde_json::to_string(&doc).unwrap();
+        // El campo nuevo solo se escribe en quien lo usa: el resto de figuras
+        // se guardan exactamente como antes.
+        assert_eq!(json.matches("\"pack\"").count(), 1, "{json}");
+        assert!(json.contains("\"kind\":\"PackIcon\""));
+        let back: Doc = serde_json::from_str(&json).unwrap();
+        let (Item::Node(a), Item::Node(b)) = (&doc.items[0], &back.items[0]) else { panic!() };
+        assert_eq!(a, b);
+        assert_eq!(b.pack.as_deref(), Some("AWS/Arch_Containers/64/Arch_Amazon-Elastic-Kubernetes-Service_64.svg"));
+        // Un proyecto de antes de los paquetes (sin el campo) se abre igual…
+        let old = r#"{"items":[{"Node":{"id":8,"kind":{"Icon":"Server"},"rect":[0.0,0.0,72.0,72.0],"text":"srv"}}]}"#;
+        let doc: Doc = serde_json::from_str(old).unwrap();
+        let Item::Node(n) = &doc.items[0] else { panic!() };
+        assert_eq!((n.kind, n.pack.as_deref()), (NodeKind::Icon(IconKind::Server), None));
+        // …y uno retocado a mano, con el tipo pero sin decir qué icono, también.
+        let odd = r#"{"items":[{"Node":{"id":9,"kind":"PackIcon","rect":[0.0,0.0,72.0,72.0]}}]}"#;
+        let doc: Doc = serde_json::from_str(odd).unwrap();
+        let Item::Node(n) = &doc.items[0] else { panic!() };
+        assert_eq!((n.kind, n.pack.as_deref()), (NodeKind::PackIcon, None));
+    }
+
+    #[test]
+    fn pack_icons_behave_like_the_built_in_icons() {
+        let name = "Amazon Elastic Kubernetes Service";
+        let pack = Node::new_pack(1, "AWS/eks.svg", name, pos2(100.0, 100.0), [10, 20, 30, 255]);
+        let own = Node::new(2, NodeKind::Icon(IconKind::Server), pos2(100.0, 100.0), [10, 20, 30, 255]);
+        assert!(pack.kind.is_icon_like() && own.kind.is_icon_like() && !NodeKind::Rect.is_icon_like());
+        // Mismo tamaño, misma letra y el texto en el mismo sitio (debajo).
+        assert_eq!((pack.rect, pack.text_size), (own.rect, own.text_size));
+        assert_eq!(pack.text_area(), own.text_area());
+        assert_eq!(pack.text, name, "el nombre oficial completo");
+        // El nombre largo se parte en renglones y cuenta para la caja…
+        let label = pack.label_bounds().unwrap();
+        assert!(label.height() > pack.text_size * 2.0, "al menos dos renglones: {label:?}");
+        assert!(pack.bounds().contains_rect(label) && pack.bounds().contains_rect(pack.rect()));
+        // …y para seleccionarlo: por el dibujo o por el nombre.
+        assert!(pack.hit(pos2(100.0, 100.0), 2.0) && pack.hit(pos2(100.0, label.max.y - 3.0), 2.0));
+        assert!(!pack.hit(pos2(100.0, label.max.y + 30.0), 2.0));
+        // Una zona lo arrastra y al duplicarlo la copia apunta al mismo icono.
+        let mut doc = Doc::default();
+        let mut zone = Node::new(doc.new_id(), NodeKind::Zone, pos2(100.0, 100.0), [0, 0, 0, 255]);
+        zone.rect = [0.0, 0.0, 400.0, 300.0];
+        doc.items.push(Item::Node(zone));
+        doc.items.push(Item::Node(pack.clone()));
+        assert_eq!(carried_items(&doc.items, 0), vec![1]);
+        let at = duplicate_node(&mut doc, 1, vec2(20.0, 20.0)).unwrap();
+        let Item::Node(copy) = &doc.items[at] else { panic!() };
+        assert_eq!((copy.pack.as_deref(), copy.text.as_str()), (Some("AWS/eks.svg"), name));
+        assert_ne!(copy.id, pack.id);
+    }
+
+    #[test]
+    fn a_pack_icon_draws_only_its_background_and_has_a_placeholder() {
+        let mut n = Node::new_pack(1, "AWS/ya-no-existe.svg", "Perdido", pos2(500.0, 300.0), [0, 0, 0, 255]);
+        // El dibujo no son polilíneas (es una textura o los vectores del SVG).
+        assert!(node_paths(&n).is_empty());
+        n.fill = Some([255, 0, 0, 40]);
+        assert_eq!(node_paths(&n).len(), 1, "solo el fondo");
+        // Aunque la caja se estire, el icono va en un cuadrado centrado.
+        n.rect = [0.0, 0.0, 200.0, 80.0];
+        let sq = n.icon_square();
+        assert_eq!((sq.width(), sq.height(), sq.center()), (80.0, 80.0, pos2(100.0, 40.0)));
+        // El recuadro «?» cabe en ese cuadrado y se puede pintar.
+        let paths = pack_placeholder_paths(sq);
+        assert!(paths.len() >= 3);
+        for p in &paths {
+            assert!(p.pts.len() >= 2 && p.pts.iter().all(|q| sq.expand(0.01).contains(*q)), "{:?}", p.pts);
+            assert!(p.fill.is_none() || (p.closed && p.pts.len() >= 3));
+        }
+        // Cajas absurdas (sin tamaño) tampoco dan números imposibles.
+        for size in [0.0, 1e-6, 1e6] {
+            let sq = Rect::from_min_size(pos2(0.0, 0.0), Vec2::splat(size));
+            assert!(pack_placeholder_paths(sq).iter().all(|p| p.pts.iter().all(|q| q.x.is_finite() && q.y.is_finite()) && p.width.is_finite()));
+        }
     }
 
     #[test]
