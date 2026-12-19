@@ -4,6 +4,7 @@ use eframe::egui;
 
 mod app;
 mod background;
+mod edges;
 mod ink;
 mod gestures;
 mod iconpacks;

@@ -136,6 +136,8 @@ impl Doc {
                 }
                 Item::Image(im) => Rect::from_min_size(pos2(im.pos[0], im.pos[1]), vec2(im.size[0], im.size[1])),
                 Item::Node(n) => n.bounds(),
+                // Un conector roto (no debería haberlos) no ocupa nada.
+                Item::Edge(e) => crate::edges::route(e, &self.items).map_or(Rect::NOTHING, |r| crate::edges::bounds(e, &r)),
             };
             b = b.union(r);
         }
@@ -150,6 +152,8 @@ pub enum Item {
     Image(ImageItem),
     /// Figura de diagrama editable (caja, zona, icono…): ver `nodes.rs`.
     Node(crate::nodes::Node),
+    /// Conector entre figuras (flecha de diagrama): ver `edges.rs`.
+    Edge(crate::edges::Edge),
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]

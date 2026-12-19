@@ -1,6 +1,7 @@
 //! Interfaz y lógica de la pizarra.
 
 use crate::background::{self, Background, Paper, Pattern};
+use crate::edges;
 use crate::ink::{self, InkBuilder, InkSettings, Tip, Transform};
 use crate::model::*;
 use crate::theme::{self, ACCENT, Glass, Icon};
@@ -20,6 +21,7 @@ use std::sync::Arc;
 mod shapes_ui;
 mod buttons_ui;
 mod nodes_ui;
+mod edges_ui;
 
 const PALETTE: [Color32; 7] = [
     Color32::from_rgb(28, 28, 30),
@@ -44,10 +46,12 @@ enum Tool {
     Select,
     /// Formas: líneas, flechas, rectángulos… (ver `app/shapes_ui.rs`).
     Shape,
+    /// Conector: une figuras con flechas (ver `app/edges_ui.rs`).
+    Connector,
 }
 
 impl Tool {
-    const ALL: [Tool; 6] = [Tool::Pen, Tool::Highlighter, Tool::Eraser, Tool::Shape, Tool::Text, Tool::Select];
+    const ALL: [Tool; 7] = [Tool::Pen, Tool::Highlighter, Tool::Eraser, Tool::Shape, Tool::Connector, Tool::Text, Tool::Select];
     fn icon(self) -> Icon {
         match self {
             Tool::Pen => Icon::Pen,
@@ -56,6 +60,7 @@ impl Tool {
             Tool::Text => Icon::Text,
             Tool::Select => Icon::Select,
             Tool::Shape => Icon::Shapes,
+            Tool::Connector => Icon::Connector,
         }
     }
     fn tip(self) -> &'static str {
@@ -66,6 +71,7 @@ impl Tool {
             Tool::Text => "Texto  (T)",
             Tool::Select => "Mover y redimensionar  (V)",
             Tool::Shape => "Formas: línea, flecha, rectángulo…  (F)",
+            Tool::Connector => "Conector: arrastra de una figura a otra para unirlas  (C)",
         }
     }
     fn key(self) -> Key {
@@ -76,6 +82,7 @@ impl Tool {
             Tool::Text => Key::T,
             Tool::Select => Key::V,
             Tool::Shape => Key::F,
+            Tool::Connector => Key::C,
         }
     }
 }
@@ -149,6 +156,8 @@ pub struct Pizarra {
     shapes: shapes_ui::ShapesUi,
     /// Figuras de diagrama: panel, arrastre y edición (ver `app/nodes_ui.rs`).
     nodes: nodes_ui::NodesUi,
+    /// Conectores entre figuras: arrastre y edición (ver `app/edges_ui.rs`).
+    edges: edges_ui::EdgesUi,
     ink: InkSettings,
     last_frame_t: f64,
     perf: Perf,
@@ -226,6 +235,7 @@ impl Pizarra {
             builder: None,
             shapes: Default::default(),
             nodes: Default::default(),
+            edges: Default::default(),
             ink: InkSettings::load(),
             last_frame_t: 0.0,
             perf: Perf::default(),
@@ -612,6 +622,7 @@ impl Pizarra {
         // Figuras de diagrama: panel lateral y propiedades de la seleccionada.
         self.nodes_panel(ctx);
         self.node_props(ctx);
+        self.edge_props(ctx);
 
         // Acciones (arriba a la derecha)
         let actions = egui::Area::new(egui::Id::unique("actions"))
@@ -1433,6 +1444,7 @@ impl Pizarra {
                 Item::Text(t) => Rect::from_min_size(pos2(t.pos[0], t.pos[1]), vec2(t.size * t.text.chars().count().max(1) as f32 * 0.55, t.size * 1.3)),
                 Item::Image(im) => Rect::from_min_size(pos2(im.pos[0], im.pos[1]), vec2(im.size[0], im.size[1])),
                 Item::Node(n) => n.bounds(),
+                Item::Edge(e) => edges::route(e, &self.doc.items).map_or(Rect::NOTHING, |r| edges::bounds(e, &r)),
             };
             b = b.union(r);
         }
@@ -1449,6 +1461,7 @@ impl Pizarra {
     fn set_tool(&mut self, t: Tool) {
         self.finish_text_edit();
         self.finish_node_edit();
+        self.finish_edge_edit();
         if t != Tool::Select {
             self.selected = None;
         }
@@ -1460,6 +1473,10 @@ impl Pizarra {
         if let Some(i) = self.selected.or(self.editing_text) {
             if matches!(self.doc.items.get(i), Some(Item::Node(_))) {
                 self.set_node_stroke(i, c);
+                return;
+            }
+            if matches!(self.doc.items.get(i), Some(Item::Edge(_))) {
+                self.set_edge_stroke(i, c);
                 return;
             }
             if let Some(Item::Text(tb)) = self.doc.items.get(i) {
@@ -1509,6 +1526,13 @@ impl Pizarra {
                 let b = n.bounds();
                 Rect::from_min_max(self.to_screen(origin, b.min), self.to_screen(origin, b.max))
             }
+            Item::Edge(e) => match edges::route(e, &self.doc.items) {
+                Some(r) => {
+                    let b = edges::bounds(e, &r);
+                    Rect::from_min_max(self.to_screen(origin, b.min), self.to_screen(origin, b.max))
+                }
+                None => Rect::NOTHING,
+            },
         }
     }
 
@@ -1516,10 +1540,15 @@ impl Pizarra {
     ///
     /// Las zonas de los diagramas se pintan detrás de todo, así que también
     /// se miran las últimas (y solo se dejan coger por el borde o el título).
+    /// Los conectores van justo encima de las zonas y debajo de lo demás.
     fn hit_test(&self, painter: &egui::Painter, origin: Pos2, p: Pos2) -> Option<usize> {
         let w = self.to_world(origin, p);
         let hit = |i: usize| {
             let item = &self.doc.items[i];
+            // Un conector se coge por su línea (o su etiqueta), no por su caja.
+            if let Item::Edge(e) = item {
+                return edges::hit_at(e, &self.doc.items, w, edges_ui::HIT_PX / self.zoom);
+            }
             let r = self.item_screen_rect(painter, origin, item);
             if !r.expand(4.0).contains(p) {
                 return false;
@@ -1531,8 +1560,13 @@ impl Pizarra {
             }
         };
         let is_zone = |i: usize| matches!(&self.doc.items[i], Item::Node(n) if n.is_zone());
+        let is_edge = |i: usize| matches!(&self.doc.items[i], Item::Edge(_));
         let n = self.doc.items.len();
-        (0..n).rev().find(|&i| !is_zone(i) && hit(i)).or_else(|| (0..n).rev().find(|&i| is_zone(i) && hit(i)))
+        (0..n)
+            .rev()
+            .find(|&i| !is_zone(i) && !is_edge(i) && hit(i))
+            .or_else(|| (0..n).rev().find(|&i| is_edge(i) && hit(i)))
+            .or_else(|| (0..n).rev().find(|&i| is_zone(i) && hit(i)))
     }
 
     fn resize_handle(&self, painter: &egui::Painter, origin: Pos2) -> Option<(usize, Rect)> {
@@ -1553,7 +1587,7 @@ impl Pizarra {
         self.canvas_rect = rect;
         let origin = rect.min;
         let pointer = response.hover_pos().or(response.interact_pointer_pos());
-        let typing = self.editing_text.is_some() || self.nodes.editing.is_some();
+        let typing = self.editing_text.is_some() || self.nodes.editing.is_some() || self.edges.editing.is_some();
         self.canvas_hovered = response.hovered() || response.dragged();
 
         if response.clicked() || response.drag_started() {
@@ -1705,6 +1739,7 @@ impl Pizarra {
                 Tool::Pen | Tool::Highlighter => self.input_draw(&ctx, &response, origin, now),
                 Tool::Eraser => self.input_erase(&response, origin),
                 Tool::Shape => self.input_shape(&ctx, &response, origin),
+                Tool::Connector => self.input_connector(&response, &painter, origin),
                 Tool::Text => self.input_text(&response, &painter, origin),
                 Tool::Select => self.input_select(&response, &painter, origin),
             }
@@ -1730,6 +1765,7 @@ impl Pizarra {
 
         self.shapes_tick(&ctx, now);
         self.nodes_tick(&ctx);
+        self.edges_tick(&ctx);
 
         // --- Dibujo
         if self.fit_on_next_frame {
@@ -1752,7 +1788,7 @@ impl Pizarra {
             if let Some(Item::Node(n)) = self.doc.items.get(i) {
                 // Las figuras tienen su propia selección: 8 tiradores y guías.
                 self.paint_node_selection(&painter, origin, n);
-            } else if let Some(item) = self.doc.items.get(i) {
+            } else if let Some(item) = self.doc.items.get(i).filter(|it| !matches!(it, Item::Edge(_))) {
                 let r = self.item_screen_rect(&painter, origin, item).expand(5.0);
                 painter.rect_stroke(r, 6.0, EStroke::new(1.5, ACCENT), egui::StrokeKind::Outside);
                 if let Some((_, h)) = self.resize_handle(&painter, origin) {
@@ -1761,7 +1797,9 @@ impl Pizarra {
                 }
             }
         }
-
+        // Conectores: tiradores del seleccionado, puntos de anclaje, el que
+        // se está creando…
+        self.paint_edges_overlay(&ctx, &painter, origin);
 
         // Cruz en el centro del zoom (táctil de la tableta y trackpad)
         if let Some(c) = self.touch_center {
@@ -1813,6 +1851,7 @@ impl Pizarra {
         // Editor de texto flotante
         self.text_editor(&ctx, origin);
         self.node_text_editor(&ctx, &painter, origin);
+        self.edge_label_editor(&ctx, &painter, origin);
     }
 
     fn eraser_radius(&self) -> f32 {
@@ -1926,11 +1965,20 @@ impl Pizarra {
                 // goma sobre el papel limpio.
                 let over_ink = self.doc.items.iter().any(|it| matches!(it, Item::Stroke(s) if touches(s)));
                 let tap = r.clicked() && !over_ink;
-                self.doc.items.retain(|it| match it {
-                    Item::Stroke(s) => !touches(s),
-                    Item::Node(n) if n.is_note() => !(tap && n.hit(w, rad)),
-                    Item::Node(n) => !n.hit(w, rad),
-                    _ => true,
+                // Los conectores que toca la goma (por índice: para saberlo
+                // hay que mirar las figuras a las que van enganchados).
+                let cut = edges::hit_indices(&self.doc.items, w, rad);
+                let mut index = 0;
+                self.doc.items.retain(|it| {
+                    let i = index;
+                    index += 1;
+                    match it {
+                        Item::Stroke(s) => !touches(s),
+                        Item::Node(n) if n.is_note() => !(tap && n.hit(w, rad)),
+                        Item::Node(n) => !n.hit(w, rad),
+                        Item::Edge(_) => !cut.contains(&i),
+                        _ => true,
+                    }
                 });
                 if self.doc.items.len() != before {
                     // Con una nota se va lo escrito encima; los índices cambian.
@@ -1974,6 +2022,11 @@ impl Pizarra {
     }
 
     fn input_select(&mut self, r: &egui::Response, painter: &egui::Painter, origin: Pos2) {
+        // Los conectores van primero: sus tiradores y las flechitas de
+        // "conexión rápida" quedan fuera de las figuras.
+        if self.edges_input_edit(r, painter, origin) {
+            return;
+        }
         // Las figuras de diagrama tienen su propia lógica (tiradores, guías,
         // zonas que arrastran lo de dentro…): si el gesto era suyo, ya está.
         if self.nodes_input_select(r, painter, origin) {
@@ -2029,8 +2082,9 @@ impl Pizarra {
                         im.pos[0] += d.x;
                         im.pos[1] += d.y;
                     }
-                    // Las figuras se mueven en `nodes_input_select`.
-                    Item::Node(_) => {}
+                    // Las figuras se mueven en `nodes_input_select` y los
+                    // conectores, en `edges_input_edit`.
+                    Item::Node(_) | Item::Edge(_) => {}
                 },
                 Some(DragOp::Resize(i)) => {
                     if let Item::Image(im) = &mut self.doc.items[i] {
@@ -2138,6 +2192,13 @@ impl Pizarra {
                 }
             }
         }
+        // Después los conectores: encima de las zonas y debajo de las
+        // figuras (así las flechas "mueren" en el borde de cada figura).
+        for (i, item) in items.iter().enumerate() {
+            if let Item::Edge(e) = item {
+                self.paint_edge(painter, origin, e, &items, Some(i) == self.edges.editing);
+            }
+        }
         for (i, item) in items.iter_mut().enumerate() {
             if Some(i) == self.editing_text {
                 continue;
@@ -2149,6 +2210,7 @@ impl Pizarra {
                         self.paint_node(painter, origin, n, Some(i) == self.nodes.editing);
                     }
                 }
+                Item::Edge(_) => {} // ya pintados, justo encima de las zonas
                 Item::Stroke(s) => {
                     // Descarte barato antes de calcular nada.
                     let b = match &s.cache.0 {
@@ -2188,7 +2250,7 @@ impl Pizarra {
 
     fn paint_item(&mut self, ctx: &egui::Context, painter: &egui::Painter, origin: Pos2, item: &Item) {
         match item {
-            Item::Stroke(_) | Item::Node(_) => {} // se pintan en paint_items
+            Item::Stroke(_) | Item::Node(_) | Item::Edge(_) => {} // se pintan en paint_items
             Item::Text(t) => {
                 painter.text(
                     self.to_screen(origin, pos2(t.pos[0], t.pos[1])),
@@ -2603,7 +2665,7 @@ impl Pizarra {
         // Escribiendo: en un texto del lienzo, en una figura o en cualquier
         // casilla (el buscador de figuras, un nombre de proyecto…). Entonces
         // las teclas son letras, no atajos.
-        let typing = self.editing_text.is_some() || self.nodes.editing.is_some() || ctx.egui_wants_keyboard_input();
+        let typing = self.editing_text.is_some() || self.nodes.editing.is_some() || self.edges.editing.is_some() || ctx.egui_wants_keyboard_input();
         let events = ctx.input(|i| i.events.clone());
         for ev in &events {
             match ev {

@@ -21,6 +21,7 @@
 //! para no chocar con los que ya use el PDF original.
 
 use crate::background::{Background, Pattern};
+use crate::edges::{self, Edge};
 use crate::ink;
 use crate::model::{Doc, Item};
 use crate::nodes::{self, Node};
@@ -208,20 +209,41 @@ fn page_content(doc: &Doc, page: Rect, m: [f32; 6], images: &BTreeSet<u64>, alph
         background(&mut c, page, doc.background, alphas);
     }
 
-    // Dos pasadas, como en pantalla: primero las zonas (DMZ, LAN…), que son
-    // el "suelo" del diagrama, y después todo lo demás en su orden.
-    for zones in [true, false] {
-        for it in &doc.items {
+    // Tres pasadas, como en pantalla: primero las zonas (DMZ, LAN…), que son
+    // el "suelo" del diagrama; después los conectores (así las flechas acaban
+    // en el borde de las figuras, que se pintan encima); y después todo lo
+    // demás en su orden.
+    let layer = |it: &Item| match it {
+        Item::Node(n) if n.is_zone() => 0,
+        Item::Edge(_) => 1,
+        _ => 2,
+    };
+    // Fondo de las etiquetas de los conectores: el color del papel (blanco
+    // si debajo va la página de un PDF importado).
+    let paper_color = if paper {
+        let p = doc.background.paper.color();
+        [p.r(), p.g(), p.b(), 255]
+    } else {
+        [255, 255, 255, 255]
+    };
+    for pass in 0..3 {
+        for it in doc.items.iter().filter(|it| layer(it) == pass) {
             match it {
-                // Las zonas van en la primera pasada; todo lo demás, en la segunda.
                 Item::Node(n) => {
-                    if n.is_zone() != zones || !n.bounds().intersects(page) {
+                    if !n.bounds().intersects(page) {
                         continue;
                     }
                     node(&mut c, n, alphas);
                     drawn += 1;
                 }
-                _ if zones => {}
+                Item::Edge(e) => {
+                    let Some(r) = edges::route(e, &doc.items) else { continue };
+                    if !edges::bounds(e, &r).intersects(page) {
+                        continue;
+                    }
+                    edge(&mut c, e, &r, paper_color, alphas);
+                    drawn += 1;
+                }
                 Item::Stroke(s) => {
                     let k = s.bounds();
                     if !Rect::from_min_max(pos2(k[0], k[1]), pos2(k[2], k[3])).intersects(page) {
@@ -280,7 +302,38 @@ fn page_content(doc: &Doc, page: Rect, m: [f32; 6], images: &BTreeSet<u64>, alph
 /// uniones redondeadas no se le peguen a lo que se dibuje después.
 fn node(c: &mut String, n: &Node, alphas: &mut BTreeSet<u8>) {
     c.push_str("q 1 j 1 J\n");
-    for p in nodes::node_paths(n) {
+    paths(c, &nodes::node_paths(n), alphas);
+    node_text(c, n, alphas);
+    c.push_str("Q\n");
+}
+
+/// Un conector: su línea y sus puntas (las mismas polilíneas que en
+/// pantalla, de `edges::edge_paths`) y, encima, su etiqueta sobre una
+/// pastilla del color del papel para que la línea no la tache.
+///
+/// `1 j 0 J`: uniones redondeadas pero extremos cortados a ras, para que la
+/// línea no se meta en la figura en la que acaba.
+fn edge(c: &mut String, e: &Edge, r: &edges::Routed, paper: [u8; 4], alphas: &mut BTreeSet<u8>) {
+    c.push_str("q 1 j 0 J\n");
+    paths(c, &edges::edge_paths(e, r), alphas);
+    let text = e.label_line();
+    if !text.is_empty() {
+        let size = e.label_size;
+        let w = helvetica_width(&text, size);
+        let pill = edges::label_pill(e, r, w);
+        let pts = nodes::round_rect_pts(pill, pill.height() * 0.3);
+        paths(c, &[nodes::PathDraw { pts, closed: true, fill: Some(paper), stroke: None, width: 0.0, dashed: false, hub: None }], alphas);
+        set_fill(c, e.text_color(), alphas);
+        // Centrado: la línea base queda algo por debajo del centro de la pastilla.
+        let (x, baseline) = (pill.center().x - w / 2.0, pill.center().y + size * 0.35);
+        let _ = writeln!(c, "BT /PzF1 {} Tf 1 0 0 -1 {} {} Tm ({}) Tj ET", f(size), f(x), f(baseline), pdf_text(&text));
+    }
+    c.push_str("Q\n");
+}
+
+/// Escribe una lista de polilíneas (relleno y/o línea, con sus rayas).
+fn paths(c: &mut String, list: &[nodes::PathDraw], alphas: &mut BTreeSet<u8>) {
+    for p in list {
         if p.pts.len() < 2 {
             continue;
         }
@@ -313,8 +366,6 @@ fn node(c: &mut String, n: &Node, alphas: &mut BTreeSet<u8>) {
             }
         }
     }
-    node_text(c, n, alphas);
-    c.push_str("Q\n");
 }
 
 /// Texto de una figura: partido en líneas al ancho disponible y centrado
@@ -1043,6 +1094,155 @@ mod node_tests {
         assert!(c.contains("(revisar) Tj") && c.contains("(DMZ) Tj"), "original + nota");
         let (res, _) = parsed.get_page_resources(page).unwrap();
         assert!(parsed.get_dict_in_dict(res.unwrap(), b"ExtGState").unwrap().has(b"PzGS255"));
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+    use crate::edges::{Cap, End, Route};
+    use crate::model::{Layout, A4_H, PAGE_GAP};
+    use crate::nodes::{NodeKind, Side};
+
+    /// Zona DMZ con dos cajas dentro unidas por un conector con etiqueta.
+    fn diagram() -> Doc {
+        let mut doc = Doc { layout: Layout::A4 { pages: 2, landscape: false }, ..Default::default() };
+        // El conector va el PRIMERO en la lista y la zona la ÚLTIMA: el orden
+        // de dibujo no depende de eso.
+        let mut e = Edge::new(10, End::Node { node: 1, side: Some(Side::Right) }, End::Node { node: 2, side: None }, [10, 132, 255, 255]);
+        e.label = "HTTPS 443".into();
+        e.dashed = true;
+        doc.items.push(Item::Edge(e));
+        for (id, x, text) in [(1, 150.0, "Cliente"), (2, 500.0, "Servidor")] {
+            let mut n = Node::new(id, NodeKind::Rect, pos2(x, 300.0), [28, 28, 30, 255]);
+            n.text = text.into();
+            doc.items.push(Item::Node(n));
+        }
+        let mut zona = Node::new(3, NodeKind::Zone, pos2(330.0, 300.0), [255, 149, 0, 255]);
+        zona.rect = [40.0, 200.0, 620.0, 220.0];
+        zona.text = "DMZ".into();
+        doc.items.push(Item::Node(zona));
+        doc.next_id = 10;
+        doc
+    }
+
+    #[test]
+    fn edges_are_exported_as_vectors_between_zones_and_nodes() {
+        let doc = diagram();
+        let pdf = render(&doc).unwrap();
+        let s = String::from_utf8_lossy(&pdf);
+        let parsed = lopdf::Document::load_mem(&pdf).expect("PDF válido");
+        assert_eq!(parsed.get_pages().len(), 2);
+        // Un conector, con su etiqueta; solo en la página donde está.
+        assert_eq!(s.matches("q 1 j 0 J").count(), 1);
+        assert_eq!(s.matches("(HTTPS 443) Tj").count(), 1);
+        // Orden: zona → conector → figuras.
+        let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("falta {needle}"));
+        assert!(at("(DMZ) Tj") < at("q 1 j 0 J"));
+        assert!(at("(HTTPS 443) Tj") < at("(Cliente) Tj") && at("(HTTPS 443) Tj") < at("(Servidor) Tj"));
+        // El conector: color propio, a rayas, de borde a borde de las cajas.
+        let edge = &s[at("q 1 j 0 J")..at("(HTTPS 443) Tj")];
+        assert!(edge.contains("0.039 0.518 1.000 RG"), "color de la línea");
+        assert!(edge.contains("] 0 d\n") && edge.contains("[] 0 d"), "a rayas, y luego se quitan");
+        assert!(edge.contains("230 300 m") && edge.contains("420 300 l"), "sale del borde derecho de una caja y llega al izquierdo de la otra:\n{edge}");
+        // La pastilla de la etiqueta, del color del papel, va después de la línea.
+        let paper = doc.background.paper.color();
+        let fill = format!("{:.3} {:.3} {:.3} rg", paper.r() as f32 / 255.0, paper.g() as f32 / 255.0, paper.b() as f32 / 255.0);
+        assert!(edge.rfind(&fill).unwrap() > edge.find("S\n").unwrap());
+    }
+
+    #[test]
+    fn every_route_and_cap_exports_and_free_edges_size_the_infinite_page() {
+        let mut doc = Doc::default();
+        let mut y = 100.0;
+        for route in Route::ALL {
+            for cap in Cap::ALL {
+                let mut e = Edge::new(doc.new_id(), End::free(pos2(100.0, y)), End::free(pos2(400.0, y + 60.0)), [200, 30, 30, 128]);
+                e.route = route;
+                e.start_cap = cap;
+                e.end_cap = cap;
+                doc.items.push(Item::Edge(e));
+                y += 100.0;
+            }
+        }
+        let pdf = render(&doc).unwrap();
+        let s = String::from_utf8_lossy(&pdf);
+        assert_eq!(lopdf::Document::load_mem(&pdf).expect("PDF válido").get_pages().len(), 1);
+        assert_eq!(s.matches("q 1 j 0 J").count(), 15);
+        // Línea translúcida: su opacidad está declarada en los recursos.
+        assert!(s.contains("/PzGS128 gs") && s.contains("/PzGS128 <<"));
+        // La página del lienzo infinito envuelve los conectores.
+        let b = doc.content_bounds().unwrap();
+        assert!(b.contains(pos2(100.0, 100.0)) && b.contains(pos2(400.0, 1560.0)));
+    }
+
+    #[test]
+    fn an_edge_on_the_second_page_is_drawn_only_there() {
+        let mut doc = Doc { layout: Layout::A4 { pages: 2, landscape: false }, ..Default::default() };
+        let y = A4_H + PAGE_GAP + 300.0;
+        let mut e = Edge::new(1, End::free(pos2(100.0, y)), End::free(pos2(400.0, y)), [0, 0, 0, 255]);
+        e.label = "VPN IPsec".into();
+        doc.items.push(Item::Edge(e));
+        let pdf = render(&doc).unwrap();
+        let parsed = lopdf::Document::load_mem(&pdf).expect("PDF válido");
+        let pages: Vec<_> = parsed.get_pages().into_values().collect();
+        let content = |k: usize| String::from_utf8_lossy(&parsed.get_page_content(pages[k])).into_owned();
+        assert!(!content(0).contains("VPN IPsec"));
+        assert!(content(1).contains("(VPN IPsec) Tj"));
+    }
+
+    /// Un diagrama de red de muestra con conectores de todo tipo, para verlo
+    /// con los ojos:
+    /// `CONECTORES_MUESTRA=ruta.pdf cargo test -p pizarra conectores_muestra -- --ignored`
+    #[test]
+    #[ignore]
+    fn conectores_muestra() {
+        use crate::icons::IconKind;
+        let Ok(path) = std::env::var("CONECTORES_MUESTRA") else { return };
+        let mut doc = Doc { layout: Layout::A4 { pages: 1, landscape: true }, ..Default::default() };
+        let ink = [28, 28, 30, 255];
+        let mut node = |id: u64, kind: NodeKind, x: f32, y: f32, text: &str| {
+            let mut n = Node::new(id, kind, pos2(x, y), ink);
+            n.text = text.into();
+            doc.items.push(Item::Node(n));
+        };
+        node(1, NodeKind::Cloud, 140.0, 160.0, "Internet");
+        node(2, NodeKind::Icon(IconKind::Firewall), 400.0, 160.0, "Cortafuegos");
+        node(3, NodeKind::Icon(IconKind::Server), 640.0, 160.0, "Servidor web");
+        node(4, NodeKind::Cylinder, 900.0, 330.0, "BD");
+        node(5, NodeKind::Rect, 400.0, 480.0, "Puesto de trabajo");
+        node(6, NodeKind::Diamond, 140.0, 480.0, "¿VPN?");
+        node(7, NodeKind::Ellipse, 640.0, 620.0, "Auditor");
+        node(8, NodeKind::Document, 900.0, 620.0, "Registro");
+        let mut zona = Node::new(20, NodeKind::Zone, pos2(0.0, 0.0), [255, 149, 0, 255]);
+        zona.rect = [540.0, 60.0, 460.0, 360.0];
+        zona.text = "DMZ".into();
+        doc.items.push(Item::Node(zona));
+        let auto = |node: u64| End::Node { node, side: None };
+        let side = |node: u64, s: Side| End::Node { node, side: Some(s) };
+        let mut edge = |id: u64, from: End, to: End, label: &str, tweak: &dyn Fn(&mut Edge)| {
+            let mut e = Edge::new(id, from, to, [10, 132, 255, 255]);
+            e.label = label.into();
+            tweak(&mut e);
+            doc.items.push(Item::Edge(e));
+        };
+        edge(30, auto(1), auto(2), "HTTPS 443", &|_| {});
+        edge(31, auto(2), auto(3), "", &|e| e.end_cap = Cap::FilledArrow);
+        edge(32, side(3, Side::Right), side(4, Side::Top), "SQL 5432", &|e| e.dashed = true);
+        edge(33, side(2, Side::Bottom), side(5, Side::Top), "LAN", &|e| e.start_cap = Cap::Circle);
+        edge(34, auto(6), side(1, Side::Bottom), "VPN IPsec", &|e| {
+            e.route = Route::Curved;
+            e.stroke = [200, 30, 30, 255];
+        });
+        edge(35, side(5, Side::Right), side(4, Side::Bottom), "", &|e| {
+            e.end_cap = Cap::Diamond;
+            e.line_width = 4.0;
+        });
+        edge(36, side(7, Side::Center), side(4, Side::Center), "recta al centro", &|e| e.route = Route::Straight);
+        edge(37, side(5, Side::Left), side(6, Side::Left), "rodeo", &|_| {});
+        edge(38, side(7, Side::Right), side(8, Side::Bottom), "", &|e| e.start_cap = Cap::Arrow);
+        edge(39, End::free(pos2(60.0, 700.0)), End::free(pos2(300.0, 640.0)), "suelto", &|e| e.bend = Some(30.0));
+        std::fs::write(path, render(&doc).unwrap()).unwrap();
     }
 }
 

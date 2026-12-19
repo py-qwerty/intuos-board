@@ -11,7 +11,8 @@
 //! - Dónde va el texto (`Node::text_area`) y cómo se parte en líneas.
 //! - Selección (`Node::hit`), tiradores para redimensionar (`Handle`,
 //!   `resize`) y guías de alineación (`snap_move`, `snap_resize`).
-//! - Puntos de anclaje (`Node::anchor`) para los futuros conectores.
+//! - Puntos de anclaje (`Node::anchor`), donde se enganchan los conectores
+//!   (`edges.rs`).
 
 use crate::icons::{self, IconKind, Prim};
 use crate::model::Item;
@@ -100,11 +101,7 @@ pub fn tint(c: [u8; 4]) -> [u8; 4] {
     [c[0], c[1], c[2], TINT_ALPHA]
 }
 
-/// Lado de una figura donde se engancha un conector.
-///
-/// (Los anclajes son la base de la siguiente fase, los conectores: todavía no
-/// los usa la interfaz, de ahí los `allow(dead_code)`.)
-#[allow(dead_code)]
+/// Lado de una figura donde se engancha un conector (ver `edges.rs`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Side {
     Top,
@@ -114,7 +111,6 @@ pub enum Side {
     Center,
 }
 
-#[allow(dead_code)]
 impl Side {
     pub const ALL: [Side; 5] = [Side::Top, Side::Right, Side::Bottom, Side::Left, Side::Center];
 }
@@ -225,11 +221,10 @@ impl Node {
     // ------------------------------------------------------------ anclajes
 
     /// Punto de anclaje de un lado (el centro de ese lado de la caja) o el
-    /// centro de la figura. Es donde se engancharán los conectores.
+    /// centro de la figura. Es donde se enganchan los conectores.
     ///
     /// En elipses y rombos el centro de cada lado de la caja cae justo sobre
     /// la figura; en la nube y el documento, casi.
-    #[allow(dead_code)]
     pub fn anchor(&self, side: Side) -> Pos2 {
         let r = self.rect();
         match side {
@@ -242,13 +237,11 @@ impl Node {
     }
 
     /// Los cinco anclajes: arriba, derecha, abajo, izquierda y centro.
-    #[allow(dead_code)]
     pub fn anchor_points(&self) -> [(Side, Pos2); 5] {
         Side::ALL.map(|s| (s, self.anchor(s)))
     }
 
     /// El lado cuyo anclaje queda más cerca de `p` (sin contar el centro).
-    #[allow(dead_code)]
     pub fn nearest_side(&self, p: Pos2) -> Side {
         let mut best = (Side::Top, f32::MAX);
         for s in [Side::Top, Side::Right, Side::Bottom, Side::Left] {
@@ -302,7 +295,7 @@ impl Node {
 
     /// Caja aproximada de la etiqueta de un icono (para seleccionarlo también
     /// por el nombre y para calcular lo que ocupa el dibujo).
-    fn label_bounds(&self) -> Option<Rect> {
+    pub fn label_bounds(&self) -> Option<Rect> {
         if !matches!(self.kind, NodeKind::Icon(_)) || self.text.trim().is_empty() {
             return None;
         }
@@ -476,7 +469,7 @@ fn arc(c: Pos2, rx: f32, ry: f32, a0: f32, a1: f32, n: usize) -> Vec<Pos2> {
         .collect()
 }
 
-fn round_rect_pts(r: Rect, radius: f32) -> Vec<Pos2> {
+pub fn round_rect_pts(r: Rect, radius: f32) -> Vec<Pos2> {
     let q = radius.min(r.width() / 2.0).min(r.height() / 2.0).max(0.0);
     if q < 0.01 {
         return vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
@@ -938,7 +931,8 @@ pub fn attached_strokes(items: &[Item], id: u64) -> Vec<usize> {
 /// Todo lo que se mueve con la figura `items[idx]` (sin contarla a ella):
 /// - una nota: los trazos escritos encima;
 /// - una zona: las figuras que tiene dentro, los trazos sueltos que caen
-///   dentro (70 % de su caja) y los trazos pegados a las notas de dentro.
+///   dentro (70 % de su caja), los trazos pegados a las notas de dentro y
+///   los conectores con extremos sueltos dentro.
 pub fn carried_items(items: &[Item], idx: usize) -> Vec<usize> {
     let Some(Item::Node(n)) = items.get(idx) else { return Vec::new() };
     if !n.is_zone() {
@@ -958,12 +952,18 @@ pub fn carried_items(items: &[Item], idx: usize) -> Vec<usize> {
                 out.push(i);
             }
         }
+        // Conectores con algún extremo suelto dentro de la zona (los
+        // enganchados a figuras ya las siguen solos).
+        if matches!(it, Item::Edge(e) if crate::edges::carried_by_zone(e, zr)) {
+            out.push(i);
+        }
     }
     out.sort_unstable();
     out
 }
 
-/// Desplaza una figura o un trazo (lo demás no se toca).
+/// Desplaza una figura, un trazo o los extremos sueltos de un conector (lo
+/// demás no se toca).
 pub fn translate_item(item: &mut Item, d: Vec2) {
     match item {
         Item::Node(n) => n.set_rect(n.rect().translate(d)),
@@ -974,6 +974,7 @@ pub fn translate_item(item: &mut Item, d: Vec2) {
             }
             s.cache = Default::default(); // la curva calculada ya no vale
         }
+        Item::Edge(e) => e.translate_free(d),
         _ => {}
     }
 }
@@ -1018,7 +1019,6 @@ pub fn remove_orphan_strokes(items: &mut Vec<Item>) -> usize {
 
 /// La figura con ese identificador (para los conectores: guardan `id`, no el
 /// índice, porque los índices cambian al borrar o reordenar).
-#[allow(dead_code)]
 pub fn find_node(items: &[Item], id: u64) -> Option<&Node> {
     items.iter().find_map(|it| match it {
         Item::Node(n) if n.id == id => Some(n),
