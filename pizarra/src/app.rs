@@ -129,6 +129,8 @@ pub struct Pizarra {
     pen_last_near: f64,
     /// Centro del gesto táctil en pantalla (se marca con una cruz).
     touch_center: Option<Pos2>,
+    /// El ratón está sobre el lienzo (no sobre un panel).
+    canvas_hovered: bool,
     /// Velocidad del lienzo (px/s) para la inercia propia.
     pan_vel: Vec2,
     /// Se puede deslizar: los dedos se han levantado.
@@ -181,6 +183,7 @@ impl Pizarra {
             pen_pan_last: None,
             pen_last_near: f64::MIN,
             touch_center: None,
+            canvas_hovered: false,
             pan_vel: Vec2::ZERO,
             glide: false,
             pan_from_tablet: false,
@@ -1109,6 +1112,7 @@ impl Pizarra {
         let origin = rect.min;
         let pointer = response.hover_pos().or(response.interact_pointer_pos());
         let typing = self.editing_text.is_some();
+        self.canvas_hovered = response.hovered() || response.dragged();
 
         if response.clicked() || response.drag_started() {
             self.popup = Popup::None;
@@ -1863,6 +1867,12 @@ impl eframe::App for Pizarra {
         self.handle_global_input(&ctx, now, center, view_w);
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas(ui, now));
         self.floating_ui(&ctx, now, center, view_w);
+        // Sin flecha del ratón: sobre el lienzo nunca (se ven el aro del lápiz
+        // o la cruz); sobre los paneles, solo si no se usa el lápiz ni el táctil.
+        let using_tablet = self.pen.in_range() || self.touch.fingers > 0 || self.touch_center.is_some();
+        if (self.canvas_hovered && self.editing_text.is_none()) || using_tablet {
+            ctx.set_cursor_icon(CursorIcon::None);
+        }
         if self.debug {
             self.debug_panel(&ctx, now);
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
