@@ -150,6 +150,8 @@ pub struct Gesture {
     pub zoom: f32,
     /// Centro del pellizco, normalizado 0..1 sobre la tableta.
     pub zoom_center: Option<(f32, f32)>,
+    /// Centro de los dedos que mueven o hacen zoom, normalizado 0..1.
+    pub center: Option<(f32, f32)>,
     /// Gestos terminados en este frame (toques, deslizar, pellizcos).
     pub events: Vec<TouchEvent>,
 }
@@ -351,6 +353,8 @@ impl TouchPad {
         };
         if active.len() == 1 || common.len() == 1 {
             g.pan += delta(common[0].0) * self.sensitivity;
+            let c = now[&common[0].0];
+            g.center = Some((c.x, c.y));
         } else {
             // 2, 3 o más dedos activos: el centro mueve el lienzo y la
             // separación media respecto al centro hace el zoom.
@@ -359,6 +363,7 @@ impl TouchPad {
             let c0 = active.iter().fold(egui::Vec2::ZERO, |a, k| a + pt(&self.prev[k])) / n;
             let c1 = active.iter().fold(egui::Vec2::ZERO, |a, k| a + pt(&now[k])) / n;
             g.pan += (c1 - c0) * self.sensitivity;
+            g.center = Some((c1.x, c1.y * TOUCH_ASPECT));
             let s0 = active.iter().map(|k| (pt(&self.prev[k]) - c0).length()).sum::<f32>() / n;
             let s1 = active.iter().map(|k| (pt(&now[k]) - c1).length()).sum::<f32>() / n;
             if s0 > 0.01 && s1 > 0.01 {

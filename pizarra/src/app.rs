@@ -127,6 +127,8 @@ pub struct Pizarra {
     pen_pan_last: Option<Pos2>,
     /// Última vez (segundos) que el lápiz estuvo cerca: rechazo de palma.
     pen_last_near: f64,
+    /// Centro del gesto táctil en pantalla (se marca con una cruz).
+    touch_center: Option<Pos2>,
     /// Modo foco: paneles ocultos.
     focus: bool,
     /// Modo debug: mapa de la tableta, lápiz, dedos, palmas, eventos.
@@ -172,6 +174,7 @@ impl Pizarra {
             pen_down: false,
             pen_pan_last: None,
             pen_last_near: f64::MIN,
+            touch_center: None,
             focus: false,
             debug: false,
             last_buttons: 0,
@@ -1134,6 +1137,13 @@ impl Pizarra {
         if g.pan != Vec2::ZERO {
             self.offset += g.pan;
         }
+        let to_screen = |(x, y): (f32, f32)| pos2(rect.min.x + x * rect.width(), rect.min.y + y * rect.height());
+        if let Some(c) = g.center {
+            self.touch_center = Some(to_screen(c));
+        }
+        if self.touch.fingers == 0 || pen_near {
+            self.touch_center = None;
+        }
         if g.zoom != 1.0 {
             let anchor = g
                 .zoom_center
@@ -1193,6 +1203,16 @@ impl Pizarra {
                 let c = if self.glass().dark { Color32::from_white_alpha(140) } else { Color32::from_black_alpha(110) };
                 painter.circle_stroke(p, self.eraser_radius(), EStroke::new(1.0, c));
             }
+        }
+
+        // Cruz en el centro del gesto táctil (mover / zoom)
+        if let Some(c) = self.touch_center {
+            let halo = if self.glass().dark { Color32::from_black_alpha(160) } else { Color32::from_white_alpha(220) };
+            for (w, col) in [(4.0, halo), (1.6, ACCENT)] {
+                painter.line_segment([c - vec2(14.0, 0.0), c + vec2(14.0, 0.0)], EStroke::new(w, col));
+                painter.line_segment([c - vec2(0.0, 14.0), c + vec2(0.0, 14.0)], EStroke::new(w, col));
+            }
+            painter.circle_stroke(c, 6.0, EStroke::new(1.6, ACCENT));
         }
 
         // Cursor del lápiz (el del sistema no se mueve en modo Wacom)
