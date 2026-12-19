@@ -46,6 +46,9 @@ pub struct InkSettings {
     /// Dibuja un poco por delante del lápiz para esconder la latencia.
     pub prediction: bool,
     pub prediction_ms: f32,
+    /// Al levantar el lápiz, completar el trazo hasta donde está de verdad la
+    /// punta (el suavizado va un poco por detrás y se comería el final).
+    pub finish_to_pen: bool,
     /// Distancia entre muestras de la curva, en píxeles de pantalla.
     pub curve_spacing: f32,
     /// Sin sincronía vertical: menos latencia (se aplica al reiniciar).
@@ -93,6 +96,7 @@ impl Default for InkSettings {
             max_width: 1.4,
             prediction: true,
             prediction_ms: 12.0,
+            finish_to_pen: true,
             curve_spacing: 1.5,
             low_latency: false,
             show_perf: false,
@@ -203,6 +207,8 @@ pub struct InkBuilder {
     fy: OneEuro,
     anchor: Option<Pos2>,
     last: Option<(Pos2, f64)>,
+    /// Última posición real (sin filtrar) de la punta.
+    raw_last: Option<Pos2>,
     sim_pressure: f32,
     velocity: Vec2, // px/s, suavizada
     base_width: f32,
@@ -221,6 +227,7 @@ impl InkBuilder {
             s: s.clone(),
             anchor: None,
             last: None,
+            raw_last: None,
             sim_pressure: 0.6,
             velocity: Vec2::ZERO,
             base_width: width / zoom,
@@ -245,6 +252,7 @@ impl InkBuilder {
     /// `x, y`: pantalla (puntos). `pressure`: 0..1 si el driver la da (la
     /// tableta tiene 1024 niveles), `None` si viene como ratón. `t`: segundos.
     pub fn pen_sample(&mut self, x: f32, y: f32, pressure: Option<f32>, t: f64) {
+        self.raw_last = Some(pos2(x, y));
         // 1. Filtro 1€
         let f = pos2(self.fx.filter(x, t), self.fy.filter(y, t));
 
@@ -314,8 +322,36 @@ impl InkBuilder {
             .collect()
     }
 
-    pub fn finish(self) -> Option<Stroke> {
+    pub fn finish(mut self) -> Option<Stroke> {
+        if self.s.finish_to_pen {
+            self.catch_up();
+        }
         (!self.stroke.points.is_empty()).then_some(self.stroke)
+    }
+
+    /// Lleva el final del trazo desde la última posición suavizada hasta la
+    /// posición real de la punta, afinando el grosor como al levantar.
+    fn catch_up(&mut self) {
+        let (Some(raw), Some((lp, _)), Some(last)) = (self.raw_last, self.last, self.stroke.points.last().copied()) else {
+            return;
+        };
+        // Con estabilizador el pincel va a propósito una "cuerda" por detrás:
+        // se respeta, solo se recupera lo que se quedó atrás el filtro.
+        let full = raw - lp;
+        let l = self.s.stabilizer.max(0.0);
+        let d = if full.length() > l { full * (1.0 - l / full.length()) } else { Vec2::ZERO };
+        let len = d.length();
+        if len < 0.5 {
+            return;
+        }
+        let steps = ((len / 2.0).ceil() as usize).clamp(1, 40);
+        for k in 1..=steps {
+            let a = k as f32 / steps as f32;
+            let w = self.to_world(lp + d * a);
+            let width = last.w * (1.0 - 0.25 * a);
+            self.stroke.points.push(StrokePoint { x: w.x, y: w.y, w: width });
+        }
+        self.stroke.cache = Default::default();
     }
 }
 
@@ -522,6 +558,22 @@ pub fn emit(geom: &Geometry, mesh: &mut Mesh, xf: &Transform, color: Color32, ro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stroke_ends_where_the_pen_lifts() {
+        // Línea recta rápida de 0 a 300 px con mucho suavizado: el filtro se
+        // queda atrás, pero al terminar el trazo llega a la punta.
+        let s = InkSettings { smoothing: 1.0, responsiveness: 0.0, ..Default::default() };
+        let run = |finish_to_pen: bool| {
+            let mut b = InkBuilder::new(&InkSettings { finish_to_pen, ..s.clone() }, Color32::BLACK, false, 4.0, Vec2::ZERO, 1.0);
+            for k in 0..=30 {
+                b.pen_sample(k as f32 * 10.0, 50.0, Some(0.6), k as f64 * 0.005);
+            }
+            b.finish().unwrap().points.last().unwrap().x
+        };
+        assert!(run(false) < 280.0, "sin completar, el final se queda corto");
+        assert!((run(true) - 300.0).abs() < 0.01);
+    }
 
     #[test]
     fn one_euro_removes_jitter_when_still() {

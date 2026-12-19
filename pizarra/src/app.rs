@@ -160,6 +160,8 @@ pub struct Pizarra {
     /// El clic (o el toque del lápiz) que cerró un panel no debe pintar:
     /// se ignora la herramienta hasta que se suelte.
     swallow_press: bool,
+    /// El trazo en curso lo empezó el lápiz de la tableta.
+    pen_stroke: bool,
     /// Se usó la tableta (lápiz o táctil): la flecha del ratón queda oculta
     /// hasta que se vuelva a mover el ratón o el trackpad de verdad.
     tablet_mode: bool,
@@ -223,6 +225,7 @@ impl Pizarra {
             canvas_hovered: false,
             fit_on_next_frame: false,
             swallow_press: false,
+            pen_stroke: false,
             tablet_mode: false,
             mouse_last: None,
             mouse_travel: 0.0,
@@ -738,6 +741,8 @@ impl Pizarra {
                         .on_hover_text("Un dedo mide unos 8-10; la palma 12 o más. Bájalo si la palma aún cuenta como dedo.");
 
                     section(ui, "Latencia y calidad");
+                    ui.checkbox(&mut self.ink.finish_to_pen, "Terminar el trazo justo donde levanto el lápiz")
+                        .on_hover_text("El suavizado va un poco por detrás de la punta. Con esto se completa el final al levantar. Si aun así se corta, baja el «suavizado».");
                     ui.checkbox(&mut self.ink.prediction, "Predicción (dibuja por delante del lápiz)");
                     ui.add_enabled(
                         self.ink.prediction,
@@ -1535,6 +1540,21 @@ impl Pizarra {
                 _ => {}
             }
         }
+        // Seguro: un trazo del lápiz se cierra siempre en cuanto la punta deja
+        // de apoyar, aunque se pierda el paquete de "levantado" o se cambie de
+        // herramienta a mitad (si no, el siguiente trazo se uniría a este).
+        if self.pen_stroke {
+            let drawing = self.pen.last.is_some_and(|p| p.in_range && p.tip && !(p.eraser || p.button1 || p.button2));
+            if self.builder.is_none() {
+                self.pen_stroke = false;
+            } else if !drawing {
+                if let Some(st) = self.builder.take().and_then(InkBuilder::finish) {
+                    self.checkpoint();
+                    self.doc.items.push(Item::Stroke(st));
+                }
+                self.pen_stroke = false;
+            }
+        }
 
         // --- Dibujo
         if self.fit_on_next_frame {
@@ -1645,6 +1665,7 @@ impl Pizarra {
                     }
                     self.popup = Popup::None;
                     self.builder = Some(InkBuilder::new(&self.ink, color, hl, width, view, self.zoom));
+                    self.pen_stroke = true;
                 }
                 if let Some(b) = &mut self.builder {
                     let p = ((s.pressure - th) / (1.0 - th)).clamp(0.0, 1.0);
