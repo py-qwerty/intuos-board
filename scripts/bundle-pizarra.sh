@@ -23,3 +23,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 echo "Listo: $APP"
+
+# Copia instalada en ~/Applications (la que está en el Dock). Se actualiza en
+# su sitio (rsync --delete) para que el Dock no pierda la referencia.
+# Para no instalar: INSTALAR=0 scripts/bundle-pizarra.sh
+if [ "${INSTALAR:-1}" != 0 ]; then
+  mkdir -p "$HOME/Applications/Pizarra.app"
+  rsync -a --delete "$APP/" "$HOME/Applications/Pizarra.app/"
+  echo "Instalada: $HOME/Applications/Pizarra.app"
+fi
