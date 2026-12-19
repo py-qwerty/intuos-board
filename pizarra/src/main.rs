@@ -6,6 +6,7 @@ mod app;
 mod background;
 mod ink;
 mod gestures;
+mod icons;
 mod model;
 mod pdf;
 mod pdf_doc;
