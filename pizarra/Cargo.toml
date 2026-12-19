@@ -14,6 +14,10 @@ serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
 # Exportar PDF anotado: lee el PDF original y le añade una capa por página.
 lopdf = { version = "0.48.0", default-features = false }
+# Dibujar iconos SVG importados (sin texto ni imágenes incrustadas: los iconos no los usan).
+resvg = { version = "0.51.0", default-features = false }
+# Solo descomprimir (deflate): es lo que usan los .zip de iconos.
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # Dibujar las páginas de un PDF con el motor nativo de macOS (Quartz).
 # Son las mismas versiones que ya trae eframe/winit, así que no añaden peso.
@@ -21,3 +25,6 @@ lopdf = { version = "0.48.0", default-features = false }
 objc2 = "0.6.5"
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
