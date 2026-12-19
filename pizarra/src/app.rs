@@ -129,8 +129,6 @@ pub struct Pizarra {
     pen_last_near: f64,
     /// Centro del gesto táctil en pantalla (se marca con una cruz).
     touch_center: Option<Pos2>,
-    /// Hasta cuándo se ve la cruz (segundos).
-    cross_until: f64,
     /// Velocidad del lienzo (px/s) para la inercia propia.
     pan_vel: Vec2,
     /// Se puede deslizar: los dedos se han levantado.
@@ -183,7 +181,6 @@ impl Pizarra {
             pen_pan_last: None,
             pen_last_near: f64::MIN,
             touch_center: None,
-            cross_until: f64::MIN,
             pan_vel: Vec2::ZERO,
             glide: false,
             pan_from_tablet: false,
@@ -1152,7 +1149,6 @@ impl Pizarra {
                     manual_pan += scroll;
                 }
                 self.touch_center = Some(anchor);
-                self.cross_until = now + 0.3;
             }
         }
 
@@ -1212,14 +1208,13 @@ impl Pizarra {
         if let Some(c) = g.center {
             // La cruz marca el punto hacia el que se hace el zoom.
             self.touch_center = Some(if self.ink.zoom_to_screen_center { rect.center() } else { to_screen(c) });
-            self.cross_until = now + 0.3;
-        } else if self.touch.fingers > 0 && self.touch_center.is_some() && !pen_near {
-            self.cross_until = self.cross_until.max(now + 0.3);
         }
-        if pen_near || !self.ink.show_touch_cross || now > self.cross_until {
+        // La cruz se queda hasta que se acerca el lápiz o se pinta: la cruz y
+        // el puntero del lápiz nunca se ven a la vez.
+        if self.pen.in_range() || self.builder.is_some() || !self.ink.show_touch_cross {
             self.touch_center = None;
-        } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if self.ink.zoom_to_screen_center && self.touch_center.is_some() {
+            self.touch_center = Some(rect.center()); // sigue en el centro si cambia la ventana
         }
         if g.zoom != 1.0 {
             let anchor = if self.ink.zoom_to_screen_center {
@@ -1290,7 +1285,7 @@ impl Pizarra {
 
         // Cursor del lápiz (el del sistema no se mueve en modo Wacom)
         // Mientras se usa el táctil (o el trackpad) no se ve el puntero.
-        let touching = self.touch.fingers > 0 || self.touch_center.is_some();
+        let touching = self.touch.fingers > 0;
         // Solo aparece con el lápiz cerca de la tableta.
         if let Some(p) = self.pen_pos.filter(|_| !touching) {
             let r = match self.effective_tool() {
