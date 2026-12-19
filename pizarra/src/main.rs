@@ -8,6 +8,7 @@ mod ink;
 mod gestures;
 mod model;
 mod pdf;
+mod pdf_doc;
 mod pen;
 mod projects;
 mod theme;

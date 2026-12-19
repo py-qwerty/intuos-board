@@ -184,6 +184,8 @@ pub struct Pizarra {
     debug_log: std::collections::VecDeque<(f64, String)>,
 
     textures: HashMap<u64, TextureHandle>,
+    /// Páginas del PDF de fondo ya dibujadas (ver `pdf_doc.rs`).
+    pdf: crate::pdf_doc::PdfView,
     file: Option<PathBuf>,
     pm: ProjectsUi,
     dirty: bool,
@@ -238,6 +240,7 @@ impl Pizarra {
             last_buttons: 0,
             debug_log: Default::default(),
             textures: HashMap::new(),
+            pdf: Default::default(),
             file: None,
             pm: ProjectsUi::default(),
             dirty: false,
@@ -505,6 +508,7 @@ impl Pizarra {
                         let fmt = match self.doc.layout {
                             Layout::Infinite => String::new(),
                             Layout::A4 { pages, .. } => format!("  ·  A4 · {pages} pág."),
+                            Layout::Pdf { pages } => format!("  ·  PDF · {pages} pág."),
                         };
                         let mark = if self.file.is_some() && !self.dirty { "" } else { "  •" };
                         let r = g.text_button(ui, &format!("{name}{fmt}{mark}")).on_hover_text("Proyectos y carpetas  (⌘P)");
@@ -936,6 +940,10 @@ impl Pizarra {
                         self.popup = Popup::None;
                         self.open(ctx, None, now);
                     }
+                    if item(ui, "Abrir PDF…", "") {
+                        self.popup = Popup::None;
+                        self.import_pdf(ctx, None, now);
+                    }
                     if item(ui, "Guardar", "⌘S") {
                         self.popup = Popup::None;
                         self.save(false, now);
@@ -960,6 +968,10 @@ impl Pizarra {
                     ui.add_space(4.0);
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui.label(egui::RichText::new("Formato").size(12.0).color(g.dim()));
+                    // Sobre un PDF el formato lo marca el propio PDF: no se elige.
+                    if let Layout::Pdf { pages } = self.doc.layout {
+                        ui.label(egui::RichText::new(format!("PDF · {pages} página{}", if pages == 1 { "" } else { "s" })).color(g.fg()));
+                    } else {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let cur = self.doc.layout;
@@ -978,6 +990,7 @@ impl Pizarra {
                             }
                         }
                     });
+                    }
                     if let Layout::A4 { pages, .. } = self.doc.layout {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(format!("{pages} página{}", if pages == 1 { "" } else { "s" })).color(g.fg()));
@@ -1205,7 +1218,7 @@ impl Pizarra {
 
     /// Encuadra el documento: la primera página en A4, todo en infinito.
     fn fit_document(&mut self) {
-        if let Some(first) = self.doc.layout.pages().first().copied() {
+        if let Some(first) = self.doc.pages().first().copied() {
             // Hueco libre entre la barra de arriba y los controles de abajo.
             let view = Rect::from_min_max(
                 self.canvas_rect.min + vec2(40.0, 64.0),
@@ -1225,7 +1238,8 @@ impl Pizarra {
     /// Cambia el formato (infinito / A4). Pone las páginas que hagan falta
     /// para que quepa lo que ya hay dibujado.
     fn set_layout(&mut self, layout: Layout, now: f64) {
-        if self.doc.layout == layout {
+        // Un documento sobre PDF no cambia de formato (perdería sus páginas).
+        if self.doc.layout == layout || self.doc.layout.is_pdf() || layout.is_pdf() {
             return;
         }
         self.checkpoint();
@@ -1243,6 +1257,7 @@ impl Pizarra {
                 Layout::Infinite => "Lienzo infinito".to_owned(),
                 Layout::A4 { landscape: false, .. } => "A4 vertical".to_owned(),
                 Layout::A4 { landscape: true, .. } => "A4 horizontal".to_owned(),
+                Layout::Pdf { .. } => "PDF".to_owned(),
             },
             now,
         );
@@ -1287,14 +1302,31 @@ impl Pizarra {
 
     /// Crea un proyecto nuevo en la carpeta del gestor y lo abre.
     fn new_project(&mut self, ctx: &egui::Context, name: &str, layout: Layout, now: f64) {
+        let doc = Doc { layout, background: self.doc.background, ..Doc::default() };
+        self.new_project_with(ctx, name, doc, now);
+    }
+
+    /// Elige un PDF (o usa `path`), crea con él un proyecto nuevo en la
+    /// carpeta del gestor —con el nombre del PDF— y lo abre.
+    fn import_pdf(&mut self, ctx: &egui::Context, path: Option<PathBuf>, now: f64) {
+        let path = path.or_else(|| rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_file());
+        let Some(path) = path else { return };
+        let res = std::fs::read(&path).map_err(|e| e.to_string()).and_then(crate::pdf_doc::import);
+        match res {
+            Ok(doc) => self.new_project_with(ctx, &project_name(&path), doc, now),
+            Err(e) => self.flash(format!("No se pudo abrir el PDF: {e}"), now),
+        }
+    }
+
+    /// Guarda `doc` como proyecto nuevo en la carpeta del gestor y lo abre.
+    fn new_project_with(&mut self, ctx: &egui::Context, name: &str, doc: Doc, now: f64) {
         if self.dirty {
             self.last_autosave = f64::MIN;
             self.autosave(now);
         }
         let dir = if self.pm.dir.as_os_str().is_empty() { projects::root() } else { self.pm.dir.clone() };
         let path = projects::unique(&dir, name, Some(projects::EXT));
-        let bg = self.doc.background;
-        let doc = Doc { layout, background: bg, ..Doc::default() };
+        let bg = doc.background;
         match serde_json::to_vec(&doc).map_err(|e| e.to_string()).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())) {
             Ok(()) => {
                 self.doc = doc;
@@ -1639,6 +1671,9 @@ impl Pizarra {
             self.fit_on_next_frame = false;
             self.fit_document();
         }
+        // Texturas del PDF de fondo: a más zoom y más densidad de pantalla, más
+        // resolución. (Sin PDF, esto suelta las del documento anterior.)
+        self.pdf.begin_frame(&ctx, &self.doc, self.zoom * ctx.pixels_per_point(), now);
         if self.doc.layout.is_pages() {
             self.paint_pages(&ui, &painter, rect, origin, now);
         } else {
@@ -1688,9 +1723,10 @@ impl Pizarra {
         }
 
         // Pista inicial
-        if self.doc.items.is_empty() && self.builder.is_none() {
+        if self.doc.items.is_empty() && self.builder.is_none() && !self.doc.layout.is_pdf() {
             let c = self.glass().dim();
             let title = match self.doc.layout {
+                Layout::Pdf { .. } => "PDF",
                 Layout::Infinite => "Lienzo infinito",
                 Layout::A4 { landscape: false, .. } => "Página A4",
                 Layout::A4 { landscape: true, .. } => "Página A4 horizontal",
@@ -2083,7 +2119,10 @@ impl Pizarra {
         let dark = self.doc.background.paper.is_dark();
         let g = self.glass();
         painter.rect_filled(rect, 0.0, if dark { Color32::from_rgb(12, 13, 16) } else { Color32::from_rgb(222, 223, 228) });
-        let pages = self.doc.layout.pages();
+        let pages = self.doc.pages();
+        // Sobre un PDF cada página se pinta con su contenido (pdf_doc.rs) en
+        // lugar del papel.
+        let is_pdf = self.doc.layout.is_pdf();
         for (i, pr) in pages.iter().enumerate() {
             let sr = Rect::from_two_pos(self.to_screen(origin, pr.min), self.to_screen(origin, pr.max));
             if !sr.expand(30.0).intersects(rect) {
@@ -2093,8 +2132,12 @@ impl Pizarra {
                 egui::Shadow { offset: [0, 6], blur: 26, spread: 0, color: Color32::from_black_alpha(if dark { 140 } else { 42 }) }
                     .as_shape(sr, egui::CornerRadius::ZERO),
             );
-            let clip = painter.with_clip_rect(sr.intersect(rect));
-            background::paint(&clip, sr, origin, self.offset, self.zoom, self.doc.background);
+            if is_pdf {
+                self.pdf.paint_page(painter, i, *pr, sr, rect);
+            } else {
+                let clip = painter.with_clip_rect(sr.intersect(rect));
+                background::paint(&clip, sr, origin, self.offset, self.zoom, self.doc.background);
+            }
             painter.text(
                 pos2(sr.max.x, sr.max.y + 8.0),
                 Align2::RIGHT_TOP,
@@ -2103,7 +2146,11 @@ impl Pizarra {
                 g.dim(),
             );
         }
-        if let Some(last) = pages.last() {
+        if is_pdf {
+            self.pdf.end_frame();
+        }
+        // (A un PDF no se le añaden páginas: tiene las que tiene.)
+        if let Some(last) = pages.last().filter(|_| !is_pdf) {
             let at = self.to_screen(origin, pos2(last.center().x, last.max.y)) + vec2(0.0, 34.0);
             let r = Rect::from_center_size(at, vec2(150.0, 32.0));
             if rect.contains_rect(r) {
@@ -2132,6 +2179,7 @@ impl Pizarra {
             Move(PathBuf, PathBuf),
             Trash(PathBuf),
             OpenFile,
+            ImportPdf,
             Close,
         }
         let g = self.glass();
@@ -2197,6 +2245,9 @@ impl Pizarra {
                             }
                             if g.text_button(ui, "Abrir archivo…").clicked() {
                                 act = Some(Act::OpenFile);
+                            }
+                            if g.text_button(ui, "Importar PDF…").on_hover_text("Crea aquí un proyecto con las páginas del PDF para anotarlo").clicked() {
+                                act = Some(Act::ImportPdf);
                             }
                             if g.text_button(ui, "Nueva carpeta").clicked() {
                                 act = Some(Act::Form(Form::NewFolder));
@@ -2360,6 +2411,9 @@ impl Pizarra {
                 self.popup = Popup::None;
                 self.open(ctx, None, now);
             }
+            // El proyecto se crea en la carpeta que se está viendo; si se
+            // cancela el diálogo, el gestor sigue abierto.
+            Act::ImportPdf => self.import_pdf(ctx, None, now),
             Act::Submit => {
                 let name = self.pm.name.clone();
                 match self.pm.form.clone() {
@@ -2463,6 +2517,8 @@ impl Pizarra {
             let path = f.path().to_path_buf();
             if path.extension().is_some_and(|e| e == "pizarra") {
                 self.open(ctx, Some(path), now);
+            } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+                self.import_pdf(ctx, Some(path), now);
             } else if let Ok(bytes) = f.bytes() {
                 if !self.add_image_bytes(bytes, view_center, view_w) {
                     self.flash("Ese archivo no es una imagen", now);
@@ -2762,12 +2818,21 @@ fn project_tile(ui: &mut egui::Ui, e: &projects::Entry, current: bool, g: Glass)
         let paper = if g.dark { Color32::from_rgb(38, 40, 48) } else { Color32::WHITE };
         let page = match e.layout {
             Some(Layout::A4 { landscape: true, .. }) => Rect::from_center_size(art.center(), vec2(96.0, 68.0)),
-            Some(Layout::A4 { .. }) => Rect::from_center_size(art.center(), vec2(66.0, 92.0)),
+            Some(Layout::A4 { .. } | Layout::Pdf { .. }) => Rect::from_center_size(art.center(), vec2(66.0, 92.0)),
             _ => art.shrink2(vec2(18.0, 6.0)),
         };
         p.add(egui::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(35) }.as_shape(page, egui::CornerRadius::same(3)));
         p.rect_filled(page, 3.0, paper);
-        if matches!(e.layout, Some(Layout::A4 { .. })) {
+        if matches!(e.layout, Some(Layout::Pdf { .. })) {
+            // Proyecto sobre PDF: renglones de "texto impreso" y la etiqueta PDF.
+            for k in 0..7 {
+                let y = page.min.y + 12.0 + k as f32 * 7.0;
+                p.line_segment([pos2(page.min.x + 8.0, y), pos2(page.max.x - 8.0 - (k % 3) as f32 * 9.0, y)], EStroke::new(1.0, g.dim().linear_multiply(0.4)));
+            }
+            let tag = Rect::from_min_size(pos2(page.min.x + 8.0, page.max.y - 26.0), vec2(34.0, 16.0));
+            p.rect_filled(tag, 4.0, Color32::from_rgb(226, 61, 52));
+            p.text(tag.center(), Align2::CENTER_CENTER, "PDF", FontId::proportional(10.5), Color32::WHITE);
+        } else if matches!(e.layout, Some(Layout::A4 { .. })) {
             for k in 0..5 {
                 let y = page.min.y + 14.0 + k as f32 * 9.0;
                 p.line_segment([pos2(page.min.x + 9.0, y), pos2(page.max.x - 9.0 - (k % 2) as f32 * 14.0, y)], EStroke::new(1.5, g.dim().linear_multiply(0.45)));
@@ -2801,6 +2866,7 @@ fn project_tile(ui: &mut egui::Ui, e: &projects::Entry, current: bool, g: Glass)
         let kind = match e.layout {
             Some(Layout::A4 { landscape: true, .. }) => "A4 horizontal",
             Some(Layout::A4 { .. }) => "A4",
+            Some(Layout::Pdf { .. }) => "PDF",
             _ => "Infinito",
         };
         format!("{kind} · {}", projects::ago(e.modified))

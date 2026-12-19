@@ -76,6 +76,9 @@ fn peek_layout(path: &Path) -> Option<Layout> {
         Some(Layout::Infinite)
     } else if head.contains("\"layout\":{\"A4\"") {
         Some(Layout::A4 { pages: 1, landscape: head.contains("\"landscape\":true") })
+    } else if head.contains("\"layout\":{\"Pdf\"") {
+        // Proyecto hecho sobre un PDF importado (el número de páginas no hace falta aquí).
+        Some(Layout::Pdf { pages: 1 })
     } else {
         None
     }
@@ -248,6 +251,11 @@ mod tests {
         let m = move_to(&r, &sub).unwrap();
         assert!(m.starts_with(&sub) && m.exists());
         assert!(move_to(&sub, &sub).is_err());
+        // Un proyecto sobre PDF se reconoce por el principio del archivo.
+        let doc = crate::model::Doc { layout: Layout::Pdf { pages: 7 }, ..Default::default() };
+        std::fs::write(dir.join("Apuntes.pizarra"), serde_json::to_vec(&doc).unwrap()).unwrap();
+        let pdf = list(&dir).into_iter().find(|e| e.name == "Apuntes").unwrap();
+        assert_eq!(pdf.layout, Some(Layout::Pdf { pages: 1 }));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
