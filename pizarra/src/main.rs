@@ -10,6 +10,7 @@ mod model;
 mod pdf;
 mod pen;
 mod projects;
+mod shapes;
 mod theme;
 mod touch;
 

@@ -17,6 +17,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod shapes_ui;
+
 const PALETTE: [Color32; 7] = [
     Color32::from_rgb(28, 28, 30),
     Color32::from_rgb(10, 132, 255),
@@ -38,10 +40,12 @@ enum Tool {
     Eraser,
     Text,
     Select,
+    /// Formas: líneas, flechas, rectángulos… (ver `app/shapes_ui.rs`).
+    Shape,
 }
 
 impl Tool {
-    const ALL: [Tool; 5] = [Tool::Pen, Tool::Highlighter, Tool::Eraser, Tool::Text, Tool::Select];
+    const ALL: [Tool; 6] = [Tool::Pen, Tool::Highlighter, Tool::Eraser, Tool::Shape, Tool::Text, Tool::Select];
     fn icon(self) -> Icon {
         match self {
             Tool::Pen => Icon::Pen,
@@ -49,6 +53,7 @@ impl Tool {
             Tool::Eraser => Icon::Eraser,
             Tool::Text => Icon::Text,
             Tool::Select => Icon::Select,
+            Tool::Shape => Icon::Shapes,
         }
     }
     fn tip(self) -> &'static str {
@@ -58,6 +63,7 @@ impl Tool {
             Tool::Eraser => "Goma  (E)",
             Tool::Text => "Texto  (T)",
             Tool::Select => "Mover y redimensionar  (V)",
+            Tool::Shape => "Formas: línea, flecha, rectángulo…  (F)",
         }
     }
     fn key(self) -> Key {
@@ -67,6 +73,7 @@ impl Tool {
             Tool::Eraser => Key::E,
             Tool::Text => Key::T,
             Tool::Select => Key::V,
+            Tool::Shape => Key::F,
         }
     }
 }
@@ -79,6 +86,7 @@ enum Popup {
     Ink,
     Projects,
     Tip,
+    Shape,
 }
 
 /// Formulario abierto en el gestor de proyectos.
@@ -132,6 +140,8 @@ pub struct Pizarra {
     canvas_rect: Rect,
 
     builder: Option<InkBuilder>,
+    /// Herramienta «Formas» y forma automática.
+    shapes: shapes_ui::ShapesUi,
     ink: InkSettings,
     last_frame_t: f64,
     perf: Perf,
@@ -205,6 +215,7 @@ impl Pizarra {
             zoom: 1.0,
             canvas_rect: Rect::NOTHING,
             builder: None,
+            shapes: Default::default(),
             ink: InkSettings::load(),
             last_frame_t: 0.0,
             perf: Perf::default(),
@@ -529,6 +540,10 @@ impl Pizarra {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         for t in Tool::ALL {
                             if g.icon_button(ui, self.tool == t, t.tip(), t.icon()).clicked() {
+                                // Segundo clic en «Formas»: abre el selector de figura.
+                                if t == Tool::Shape && self.tool == t {
+                                    self.popup = if self.popup == Popup::Shape { Popup::None } else { Popup::Shape };
+                                }
                                 self.set_tool(t);
                             }
                         }
@@ -552,7 +567,10 @@ impl Pizarra {
                                 if text_mode { self.text_size = ts } else { self.width = w }
                             }
                         }
-                        if !text_mode {
+                        if self.tool == Tool::Shape {
+                            g.separator(ui);
+                            self.shape_kind_button(ui, g);
+                        } else if !text_mode {
                             g.separator(ui);
                             // Tipo de punta: un trazo de muestra con la punta elegida.
                             let open = self.popup == Popup::Tip;
@@ -613,6 +631,7 @@ impl Pizarra {
             Popup::Ink => self.ink_popup(ctx, popup_pos),
             Popup::Projects => self.projects_popup(ctx, now),
             Popup::Tip => self.tip_popup(ctx),
+            Popup::Shape => self.shape_popup(ctx),
             Popup::None => {}
         }
 
@@ -793,6 +812,9 @@ impl Pizarra {
                     );
                     ui.add(egui::Slider::new(&mut self.ink.min_width, 0.05..=1.0).text("grosor mínimo"));
                     ui.add(egui::Slider::new(&mut self.ink.max_width, 1.0..=2.5).text("grosor máximo"));
+
+                    section(ui, "Formas automáticas");
+                    shapes_ui::auto_shape_settings(ui, &mut self.ink);
 
                     section(ui, "Tableta");
                     ui.checkbox(&mut self.ink.map_to_window, "La tableta = la ventana (si no, toda la pantalla)");
@@ -1610,6 +1632,7 @@ impl Pizarra {
                 Tool::Pen | Tool::Highlighter if pen_active => self.pen_draw(response.hovered(), origin),
                 Tool::Pen | Tool::Highlighter => self.input_draw(&ctx, &response, origin, now),
                 Tool::Eraser => self.input_erase(&response, origin),
+                Tool::Shape => self.input_shape(&ctx, &response, origin),
                 Tool::Text => self.input_text(&response, &painter, origin),
                 Tool::Select => self.input_select(&response, &painter, origin),
             }
@@ -1634,6 +1657,8 @@ impl Pizarra {
             }
         }
 
+        self.shapes_tick(&ctx, now);
+
         // --- Dibujo
         if self.fit_on_next_frame {
             self.fit_on_next_frame = false;
@@ -1645,6 +1670,7 @@ impl Pizarra {
             background::paint(&painter, rect, origin, self.offset, self.zoom, self.doc.background);
         }
         self.paint_items(&ctx, &painter, origin);
+        self.paint_shape_preview(&painter, origin);
 
         // Selección
         if let Some(i) = self.selected {
