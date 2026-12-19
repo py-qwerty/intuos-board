@@ -43,7 +43,14 @@ pub struct Stroke {
     /// Rotulador: semitransparente y de grosor constante.
     #[serde(default)]
     pub highlighter: bool,
+    /// Curva ya calculada (no se guarda en el archivo).
+    #[serde(skip)]
+    pub cache: GeomCache,
 }
+
+/// Caché de la geometría de un trazo. Se vacía cuando cambian sus puntos.
+#[derive(Clone, Default)]
+pub struct GeomCache(pub Option<Arc<crate::ink::Geometry>>);
 
 impl Stroke {
     pub fn bounds(&self) -> [f32; 4] {

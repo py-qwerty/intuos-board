@@ -4,12 +4,28 @@ use eframe::egui;
 
 mod app;
 mod background;
+mod ink;
 mod model;
 mod theme;
 mod touch;
 
 fn main() -> eframe::Result {
+    // "Baja latencia" desactiva la sincronía vertical: el trazo aparece antes
+    // a cambio de más consumo (se lee al arrancar).
+    let low_latency = ink::InkSettings::load().low_latency;
     let options = eframe::NativeOptions {
+        wgpu_options: eframe::WgpuConfiguration {
+            surface: eframe::SurfaceConfig {
+                present_mode: if low_latency {
+                    eframe::wgpu::PresentMode::AutoNoVsync
+                } else {
+                    eframe::wgpu::PresentMode::AutoVsync
+                },
+                // Solo un frame en cola: menos retraso entre el lápiz y la pantalla.
+                desired_maximum_frame_latency: Some(1),
+            },
+            ..Default::default()
+        },
         viewport: egui::ViewportBuilder::default()
             .with_title("Pizarra")
             .with_inner_size([1440.0, 900.0])

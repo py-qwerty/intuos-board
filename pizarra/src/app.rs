@@ -1,6 +1,7 @@
 //! Interfaz y lógica de la pizarra.
 
 use crate::background::{self, Background, Paper, Pattern};
+use crate::ink::{self, InkBuilder, InkSettings, Transform};
 use crate::model::*;
 use crate::theme::{self, ACCENT, Glass, Icon};
 use crate::touch::{self, TouchPad};
@@ -71,6 +72,15 @@ enum Popup {
     None,
     Background,
     Menu,
+    Ink,
+}
+
+/// Estadísticas del último frame (panel de rendimiento).
+#[derive(Default)]
+struct Perf {
+    paint_ms: f32,
+    visible: usize,
+    vertices: usize,
 }
 
 /// Qué se está arrastrando con la herramienta Mover.
@@ -94,8 +104,10 @@ pub struct Pizarra {
     zoom: f32,
     canvas_rect: Rect,
 
-    current: Option<Stroke>,
-    last_input: Option<(Pos2, f64)>,
+    builder: Option<InkBuilder>,
+    ink: InkSettings,
+    last_frame_t: f64,
+    perf: Perf,
     erase_snapshot: Option<Doc>,
     editing_text: Option<usize>,
     focus_text: bool,
@@ -126,8 +138,10 @@ impl Pizarra {
             offset: Vec2::ZERO,
             zoom: 1.0,
             canvas_rect: Rect::NOTHING,
-            current: None,
-            last_input: None,
+            builder: None,
+            ink: InkSettings::load(),
+            last_frame_t: 0.0,
+            perf: Perf::default(),
             erase_snapshot: None,
             editing_text: None,
             focus_text: false,
@@ -441,6 +455,7 @@ impl Pizarra {
         match self.popup {
             Popup::Background => self.background_popup(ctx, popup_pos),
             Popup::Menu => self.menu_popup(ctx, popup_pos, now, center, view_w),
+            Popup::Ink => self.ink_popup(ctx, popup_pos),
             Popup::None => {}
         }
 
@@ -484,10 +499,98 @@ impl Pizarra {
             y -= 40.0;
             theme::chip(&painter, pos2(screen.min.x + 14.0, y), &format!("if1: {}", if raw.is_empty() { "—".into() } else { raw }), g, None);
         }
+        if self.ink.show_perf {
+            let fps = 1.0 / ctx.input(|i| i.stable_dt).max(1e-3);
+            y -= 40.0;
+            let txt = format!(
+                "{fps:.0} fps · tinta {:.2} ms · {} trazos visibles · {} vértices",
+                self.perf.paint_ms, self.perf.visible, self.perf.vertices
+            );
+            theme::chip(&painter, pos2(screen.min.x + 14.0, y), &txt, g, None);
+        }
         if let Some((msg, t)) = &self.status {
             if now - t < 3.5 {
                 theme::chip(&painter, pos2(screen.min.x + 14.0, y - 40.0), msg, g, None);
             }
+        }
+    }
+
+    /// Panel "Trazo": vista previa en vivo + todos los ajustes del motor de tinta.
+    fn ink_popup(&mut self, ctx: &egui::Context, top_right: Pos2) {
+        let g = self.glass();
+        let before = self.ink.clone();
+        let ink_color = self.color;
+        egui::Area::new(egui::Id::unique("ink-popup"))
+            .pivot(Align2::RIGHT_TOP)
+            .fixed_pos(top_right)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                g.frame().inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                    ui.set_width(320.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Trazo").size(15.0).strong().color(g.fg()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if g.text_button(ui, "Restablecer").clicked() {
+                                self.ink = InkSettings::default();
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+
+                    // Vista previa: una firma sintética pasada por la misma tubería.
+                    let (rect, _) = ui.allocate_exact_size(vec2(320.0, 84.0), Sense::hover());
+                    let p = ui.painter().with_clip_rect(rect);
+                    p.rect_filled(rect, 10.0, self.doc.background.paper.color());
+                    preview_stroke(&p, rect, &self.ink, ink_color);
+                    ui.add_space(8.0);
+
+                    let section = |ui: &mut egui::Ui, t: &str| {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(t).size(12.0).color(g.dim()));
+                    };
+                    ui.spacing_mut().slider_width = 170.0;
+
+                    section(ui, "Suavizado (filtro 1€)");
+                    ui.add(egui::Slider::new(&mut self.ink.smoothing, 0.0..=1.0).text("suavizado"))
+                        .on_hover_text("Quita el temblor de la mano. Más alto = líneas más limpias al ir despacio.");
+                    ui.add(egui::Slider::new(&mut self.ink.responsiveness, 0.0..=1.0).text("respuesta rápida"))
+                        .on_hover_text("Reduce el retraso cuando mueves el lápiz deprisa.");
+                    ui.add(egui::Slider::new(&mut self.ink.stabilizer, 0.0..=60.0).suffix(" px").text("estabilizador"))
+                        .on_hover_text("Cuerda virtual: el trazo sigue al lápiz con retraso. Ideal para letras y curvas limpias.");
+
+                    section(ui, "Presión y grosor");
+                    ui.add(egui::Slider::new(&mut self.ink.pressure_gamma, 0.3..=3.0).logarithmic(true).text("curva de presión"))
+                        .on_hover_text("<1: llegas antes al grosor máximo · >1: hace falta apretar más.");
+                    ui.checkbox(&mut self.ink.simulate_pressure, "Simular presión con la velocidad");
+                    ui.add_enabled(
+                        self.ink.simulate_pressure,
+                        egui::Slider::new(&mut self.ink.speed_sensitivity, 0.0..=1.0).text("sensibilidad"),
+                    );
+                    ui.add(egui::Slider::new(&mut self.ink.min_width, 0.05..=1.0).text("grosor mínimo"));
+                    ui.add(egui::Slider::new(&mut self.ink.max_width, 1.0..=2.5).text("grosor máximo"));
+
+                    section(ui, "Latencia y calidad");
+                    ui.checkbox(&mut self.ink.prediction, "Predicción (dibuja por delante del lápiz)");
+                    ui.add_enabled(
+                        self.ink.prediction,
+                        egui::Slider::new(&mut self.ink.prediction_ms, 0.0..=30.0).suffix(" ms").text("adelanto"),
+                    );
+                    ui.add(egui::Slider::new(&mut self.ink.curve_spacing, 0.5..=4.0).suffix(" px").text("separación de muestras"))
+                        .on_hover_text("Menos = curvas más finas; más = más rápido con miles de trazos.");
+                    ui.checkbox(&mut self.ink.low_latency, "Baja latencia sin vsync (al reiniciar)");
+                    ui.checkbox(&mut self.ink.show_perf, "Mostrar rendimiento");
+                });
+            });
+
+        if self.ink != before {
+            if self.ink.curve_spacing != before.curve_spacing {
+                for it in &mut self.doc.items {
+                    if let Item::Stroke(s) = it {
+                        s.cache = Default::default();
+                    }
+                }
+            }
+            self.ink.save();
         }
     }
 
@@ -569,6 +672,9 @@ impl Pizarra {
                     if item(ui, "Insertar imagen…", "") {
                         self.popup = Popup::None;
                         self.insert_image_dialog(now, center, view_w);
+                    }
+                    if item(ui, "Ajustes del trazo…", "") {
+                        self.popup = Popup::Ink;
                     }
                     ui.add_space(6.0);
                     ui.separator();
@@ -740,7 +846,7 @@ impl Pizarra {
         // --- Herramientas
         if !panning {
             match self.tool {
-                Tool::Pen | Tool::Highlighter => self.input_draw(&response, origin, now),
+                Tool::Pen | Tool::Highlighter => self.input_draw(&ctx, &response, origin, now),
                 Tool::Eraser => self.input_erase(&response, origin),
                 Tool::Text => self.input_text(&response, &painter, origin),
                 Tool::Select => self.input_select(&response, &painter, origin),
@@ -754,17 +860,7 @@ impl Pizarra {
 
         // --- Dibujo
         background::paint(&painter, rect, origin, self.offset, self.zoom, self.doc.background);
-        let items = std::mem::take(&mut self.doc.items);
-        for (i, item) in items.iter().enumerate() {
-            if Some(i) == self.editing_text {
-                continue;
-            }
-            self.paint_item(&ctx, &painter, origin, item);
-        }
-        self.doc.items = items;
-        if let Some(s) = &self.current {
-            self.paint_stroke(&painter, origin, s);
-        }
+        self.paint_items(&ctx, &painter, origin);
 
         // Selección
         if let Some(i) = self.selected {
@@ -787,7 +883,7 @@ impl Pizarra {
         }
 
         // Pista inicial
-        if self.doc.items.is_empty() && self.current.is_none() {
+        if self.doc.items.is_empty() && self.builder.is_none() {
             let c = self.glass().dim();
             painter.text(rect.center() - vec2(0.0, 14.0), Align2::CENTER_CENTER, "Lienzo infinito", FontId::proportional(22.0), c);
             painter.text(
@@ -807,47 +903,47 @@ impl Pizarra {
         (self.width * 2.5).max(8.0)
     }
 
-    fn input_draw(&mut self, r: &egui::Response, origin: Pos2, now: f64) {
-        let Some(p) = r.interact_pointer_pos() else {
-            return;
-        };
-        let hl = self.tool == Tool::Highlighter;
-        let base = if hl { self.width * 5.0 } else { self.width } / self.zoom;
-
-        if r.drag_started_by(PointerButton::Primary) || (r.clicked() && self.current.is_none()) {
-            let w = self.to_world(origin, p);
+    fn input_draw(&mut self, ctx: &egui::Context, r: &egui::Response, origin: Pos2, now: f64) {
+        let view = origin.to_vec2() + self.offset;
+        let start = r.drag_started_by(PointerButton::Primary) || (r.clicked() && self.builder.is_none());
+        if start {
+            let hl = self.tool == Tool::Highlighter;
+            let width = if hl { self.width * 5.0 } else { self.width };
             let mut color = self.color;
             if hl {
                 color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 90);
             }
-            self.current = Some(Stroke {
-                points: vec![StrokePoint { x: w.x, y: w.y, w: base }],
-                color: color.to_array(),
-                highlighter: hl,
-            });
-            self.last_input = Some((p, now));
-        } else if r.dragged_by(PointerButton::Primary) {
-            if let (Some(s), Some((lp, lt))) = (&mut self.current, self.last_input) {
-                let dist = (p - lp).length();
-                if dist >= 1.0 {
-                    let w = ((p - origin - self.offset) / self.zoom).to_pos2();
-                    let width = if hl {
-                        base
-                    } else {
-                        // Sin presión real todavía: más rápido = más fino (como una pluma).
-                        let speed = dist / ((now - lt) as f32).max(0.004);
-                        let target = base * (1.35 - speed / 2500.0).clamp(0.45, 1.35);
-                        let prev = s.points.last().map(|q| q.w).unwrap_or(base);
-                        prev * 0.75 + target * 0.25
-                    };
-                    s.points.push(StrokePoint { x: w.x, y: w.y, w: width });
-                    self.last_input = Some((p, now));
+            let mut b = InkBuilder::new(&self.ink, color, hl, width, view, self.zoom);
+            // Empezar donde se apoyó el lápiz, no donde egui detectó el arrastre.
+            if let Some(p0) = ctx.input(|i| i.pointer.press_origin()).or(r.interact_pointer_pos()) {
+                b.pen_sample(p0.x, p0.y, None, self.last_frame_t);
+            }
+            self.builder = Some(b);
+        }
+
+        if let Some(b) = &mut self.builder {
+            b.set_view(view, self.zoom);
+            if r.dragged_by(PointerButton::Primary) || start {
+                // Todas las posiciones del ratón de este frame, no solo la última:
+                // a 60 Hz de pantalla, la tableta manda ~2 por frame.
+                let moves: Vec<Pos2> = ctx.input(|i| {
+                    i.events
+                        .iter()
+                        .filter_map(|e| if let Event::PointerMoved(p) = e { Some(*p) } else { None })
+                        .collect()
+                });
+                let n = moves.len();
+                let t0 = self.last_frame_t;
+                for (k, p) in moves.into_iter().enumerate() {
+                    // Los eventos no traen hora: se reparten a lo largo del frame.
+                    let t = t0 + (now - t0) * (k + 1) as f64 / n as f64;
+                    b.pen_sample(p.x, p.y, None, t);
                 }
             }
         }
 
         if r.drag_stopped() || r.clicked() {
-            if let Some(s) = self.current.take() {
+            if let Some(s) = self.builder.take().and_then(InkBuilder::finish) {
                 self.checkpoint();
                 self.doc.items.push(Item::Stroke(s));
             }
@@ -938,10 +1034,13 @@ impl Pizarra {
             let d = r.drag_delta() / self.zoom;
             match self.drag {
                 Some(DragOp::Move(i)) => match &mut self.doc.items[i] {
-                    Item::Stroke(s) => s.points.iter_mut().for_each(|q| {
-                        q.x += d.x;
-                        q.y += d.y;
-                    }),
+                    Item::Stroke(s) => {
+                        s.points.iter_mut().for_each(|q| {
+                            q.x += d.x;
+                            q.y += d.y;
+                        });
+                        s.cache = Default::default();
+                    }
                     Item::Text(t) => {
                         t.pos[0] += d.x;
                         t.pos[1] += d.y;
@@ -1008,35 +1107,87 @@ impl Pizarra {
         }
     }
 
-    fn paint_stroke(&self, painter: &egui::Painter, origin: Pos2, s: &Stroke) {
-        let color = Color32::from_rgba_unmultiplied(s.color[0], s.color[1], s.color[2], s.color[3]);
-        let pts: Vec<Pos2> = s.points.iter().map(|q| self.to_screen(origin, pos2(q.x, q.y))).collect();
-        if pts.len() == 1 {
-            painter.circle_filled(pts[0], (s.points[0].w * self.zoom / 2.0).max(0.6), color);
-            return;
+    /// Curva de un trazo, desde la caché o calculada ahora. Se recalcula si el
+    /// zoom ha cambiado mucho (para mantener la densidad de muestras).
+    fn geometry(&self, s: &mut Stroke) -> Arc<ink::Geometry> {
+        if let Some(g) = &s.cache.0 {
+            let r = self.zoom / g.built_zoom;
+            if (0.5..=2.0).contains(&r) {
+                return g.clone();
+            }
         }
-        if s.highlighter {
-            // Grosor constante: un solo trazo para que no se oscurezcan las uniones.
-            let w = s.points[0].w * self.zoom;
-            painter.add(egui::Shape::line(pts, EStroke::new(w, color)));
-            return;
+        let g = Arc::new(ink::build_geometry(&s.points, self.ink.curve_spacing / self.zoom, self.zoom));
+        s.cache.0 = Some(g.clone());
+        g
+    }
+
+    fn stroke_color(s: &Stroke) -> Color32 {
+        Color32::from_rgba_unmultiplied(s.color[0], s.color[1], s.color[2], s.color[3])
+    }
+
+    /// Pinta todos los elementos en orden. Los trazos seguidos se juntan en
+    /// una sola malla (una llamada de dibujo) y se descartan los que no se ven.
+    fn paint_items(&mut self, ctx: &egui::Context, painter: &egui::Painter, origin: Pos2) {
+        let t_start = std::time::Instant::now();
+        let xf = Transform { origin: origin.to_vec2() + self.offset, zoom: self.zoom };
+        let clip = painter.clip_rect();
+        let view_world = Rect::from_two_pos(self.to_world(origin, clip.min), self.to_world(origin, clip.max));
+        let mut mesh = egui::epaint::Mesh::default();
+        let mut visible = 0;
+        let mut vertices = 0;
+        let flush = |mesh: &mut egui::epaint::Mesh, vertices: &mut usize| {
+            if !mesh.is_empty() {
+                *vertices += mesh.vertices.len();
+                painter.add(egui::Shape::mesh(std::mem::take(mesh)));
+            }
+        };
+
+        let mut items = std::mem::take(&mut self.doc.items);
+        for (i, item) in items.iter_mut().enumerate() {
+            if Some(i) == self.editing_text {
+                continue;
+            }
+            match item {
+                Item::Stroke(s) => {
+                    // Descarte barato antes de calcular nada.
+                    let b = match &s.cache.0 {
+                        Some(g) => g.bounds,
+                        None => {
+                            let k = s.bounds();
+                            Rect::from_min_max(pos2(k[0], k[1]), pos2(k[2], k[3]))
+                        }
+                    };
+                    if !b.intersects(view_world) {
+                        continue;
+                    }
+                    let g = self.geometry(s);
+                    ink::emit(&g, &mut mesh, &xf, Self::stroke_color(s), !s.highlighter);
+                    visible += 1;
+                }
+                other => {
+                    flush(&mut mesh, &mut vertices);
+                    self.paint_item(ctx, painter, origin, other);
+                }
+            }
         }
-        for (k, win) in pts.windows(2).enumerate() {
-            let w = (s.points[k].w + s.points[k + 1].w) / 2.0 * self.zoom;
-            painter.line_segment([win[0], win[1]], EStroke::new(w.max(0.6), color));
-            painter.circle_filled(win[1], (s.points[k + 1].w * self.zoom / 2.0).max(0.3), color);
+        self.doc.items = items;
+
+        // Trazo en curso (+ predicción)
+        if let Some(b) = &self.builder {
+            let mut pts = b.stroke.points.clone();
+            pts.extend(b.predicted());
+            let g = ink::build_geometry(&pts, self.ink.curve_spacing / self.zoom, self.zoom);
+            ink::emit(&g, &mut mesh, &xf, Self::stroke_color(&b.stroke), !b.stroke.highlighter);
         }
-        painter.circle_filled(pts[0], (s.points[0].w * self.zoom / 2.0).max(0.3), color);
+        flush(&mut mesh, &mut vertices);
+
+        let ms = t_start.elapsed().as_secs_f32() * 1000.0;
+        self.perf = Perf { paint_ms: self.perf.paint_ms * 0.9 + ms * 0.1, visible, vertices };
     }
 
     fn paint_item(&mut self, ctx: &egui::Context, painter: &egui::Painter, origin: Pos2, item: &Item) {
         match item {
-            Item::Stroke(s) => {
-                let r = self.item_screen_rect(painter, origin, item);
-                if r.intersects(painter.clip_rect()) {
-                    self.paint_stroke(painter, origin, s);
-                }
-            }
+            Item::Stroke(_) => {} // se pintan en paint_items
             Item::Text(t) => {
                 painter.text(
                     self.to_screen(origin, pos2(t.pos[0], t.pos[1])),
@@ -1181,13 +1332,44 @@ impl eframe::App for Pizarra {
         self.floating_ui(&ctx, now, center, view_w);
 
         self.autosave(now);
-        ctx.request_repaint_after(std::time::Duration::from_secs_f64(AUTOSAVE_SECS));
+        self.last_frame_t = now;
+        if self.builder.is_some() || self.ink.show_perf {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(AUTOSAVE_SECS));
+        }
     }
 
     fn on_exit(&mut self) {
         self.last_autosave = f64::MIN;
         self.dirty = true;
         self.autosave(0.0);
+    }
+}
+
+/// Dibuja en `rect` una muestra sintética procesada con los ajustes `s`:
+/// curva que acelera y frena, con algo de temblor, a 133 muestras/s.
+fn preview_stroke(p: &egui::Painter, rect: Rect, s: &InkSettings, color: Color32) {
+    let mut b = InkBuilder::new(s, color, false, 5.0, rect.min.to_vec2(), 1.0);
+    let mut t = 0.0;
+    let mut x = 16.0;
+    let mut k: u32 = 7;
+    while x < rect.width() - 16.0 {
+        let u = x / rect.width();
+        // Velocidad variable: lento en los extremos, rápido en el centro.
+        let speed = 250.0 + 2200.0 * (u * std::f32::consts::PI).sin().powi(2);
+        k = k.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let jitter = ((k >> 16) % 100) as f32 / 100.0 - 0.5;
+        let y = rect.height() / 2.0 + (u * 11.0).sin() * 22.0 + jitter * 2.5;
+        b.pen_sample(x, y, None, t);
+        t += 1.0 / 133.0;
+        x += speed / 133.0;
+    }
+    if let Some(st) = b.finish() {
+        let g = ink::build_geometry(&st.points, s.curve_spacing, 1.0);
+        let mut mesh = egui::epaint::Mesh::default();
+        ink::emit(&g, &mut mesh, &Transform { origin: rect.min.to_vec2(), zoom: 1.0 }, color, true);
+        p.add(egui::Shape::mesh(mesh));
     }
 }
 

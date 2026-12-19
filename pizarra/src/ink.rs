@@ -1,0 +1,631 @@
+//! Motor de tinta: convierte las muestras del lápiz en un trazo suave y
+//! de grosor variable, y lo dibuja como una malla de triángulos.
+//!
+//! Tubería (pipeline):
+//!
+//! ```text
+//! muestra (x, y, presión?, t)            ← pen_sample()
+//!   → filtro 1€ (quita el temblor sin añadir retraso al ir rápido)
+//!   → estabilizador de cuerda (opcional, "lazy brush")
+//!   → presión real o simulada por velocidad → curva de presión → grosor
+//!   → puntos guardados (mundo)
+//!   → Catmull-Rom centrípeta (curva suave entre puntos)
+//!   → muestras con normal y semigrosor (Geometry, se guarda en caché)
+//!   → malla con bordes suavizados de 1 px (emit, cada frame, muy barato)
+//! ```
+//!
+//! Ver `docs/trazo-estado-del-arte.md` para las fuentes de cada técnica.
+
+use crate::model::{Stroke, StrokePoint};
+use eframe::egui::{Color32, Pos2, Rect, Vec2, epaint::Mesh, pos2, vec2};
+use serde::{Deserialize, Serialize};
+use std::f32::consts::{PI, TAU};
+use std::path::PathBuf;
+
+// ===================================================================== ajustes
+
+/// Ajustes del trazo, configurables desde el panel "Trazo".
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InkSettings {
+    /// 0 = sin suavizado, 1 = máximo (filtro 1€: frecuencia de corte mínima).
+    pub smoothing: f32,
+    /// 0..1: cuánto se abre el filtro al ir rápido (filtro 1€: beta).
+    pub responsiveness: f32,
+    /// Longitud de la "cuerda" del estabilizador, en píxeles. 0 = apagado.
+    pub stabilizer: f32,
+    /// Exponente de la curva de presión: <1 más blando, >1 más duro.
+    pub pressure_gamma: f32,
+    /// Sin presión real: más rápido = más fino.
+    pub simulate_pressure: bool,
+    /// 0..1: cuánto afecta la velocidad a la presión simulada.
+    pub speed_sensitivity: f32,
+    /// Grosor mínimo y máximo, como factor del grosor elegido.
+    pub min_width: f32,
+    pub max_width: f32,
+    /// Dibuja un poco por delante del lápiz para esconder la latencia.
+    pub prediction: bool,
+    pub prediction_ms: f32,
+    /// Distancia entre muestras de la curva, en píxeles de pantalla.
+    pub curve_spacing: f32,
+    /// Sin sincronía vertical: menos latencia (se aplica al reiniciar).
+    pub low_latency: bool,
+    /// Muestra tiempos de dibujo en pantalla.
+    pub show_perf: bool,
+}
+
+impl Default for InkSettings {
+    fn default() -> Self {
+        Self {
+            smoothing: 0.5,
+            responsiveness: 0.4,
+            stabilizer: 0.0,
+            pressure_gamma: 1.0,
+            simulate_pressure: true,
+            speed_sensitivity: 0.5,
+            min_width: 0.35,
+            max_width: 1.4,
+            prediction: true,
+            prediction_ms: 12.0,
+            curve_spacing: 1.5,
+            low_latency: false,
+            show_perf: false,
+        }
+    }
+}
+
+impl InkSettings {
+    /// Frecuencia de corte mínima del filtro 1€ (Hz). Más baja = más suave.
+    pub fn min_cutoff(&self) -> f32 {
+        lerp(8.0, 0.4, self.smoothing.clamp(0.0, 1.0))
+    }
+    /// Beta del filtro 1€ (unidades: píxeles). Más alta = menos retraso rápido.
+    pub fn beta(&self) -> f32 {
+        0.0005 + 0.02 * self.responsiveness.clamp(0.0, 1.0)
+    }
+
+    pub fn path() -> Option<PathBuf> {
+        dirs::document_dir().map(|d| d.join("Pizarra").join("ajustes.json"))
+    }
+    pub fn load() -> Self {
+        Self::path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+    pub fn save(&self) {
+        if let Some(p) = Self::path() {
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            if let Ok(b) = serde_json::to_vec_pretty(self) {
+                let _ = std::fs::write(p, b);
+            }
+        }
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+// ===================================================================== filtro 1€
+
+/// Filtro 1€ (Casiez, Roussel y Vogel, CHI 2012): paso bajo con frecuencia de
+/// corte que sube con la velocidad. Lento → mucho suavizado (sin temblor);
+/// rápido → poco suavizado (sin retraso).
+#[derive(Clone)]
+pub struct OneEuro {
+    min_cutoff: f32,
+    beta: f32,
+    d_cutoff: f32,
+    prev: Option<(f32, f32, f64)>, // (x filtrado, derivada filtrada, t)
+}
+
+impl OneEuro {
+    pub fn new(min_cutoff: f32, beta: f32) -> Self {
+        Self { min_cutoff, beta, d_cutoff: 1.0, prev: None }
+    }
+
+    fn alpha(cutoff: f32, dt: f32) -> f32 {
+        let tau = 1.0 / (TAU * cutoff);
+        1.0 / (1.0 + tau / dt)
+    }
+
+    pub fn filter(&mut self, x: f32, t: f64) -> f32 {
+        let Some((xp, dxp, tp)) = self.prev else {
+            self.prev = Some((x, 0.0, t));
+            return x;
+        };
+        let dt = ((t - tp) as f32).max(1e-4);
+        let dx = (x - xp) / dt;
+        let edx = dxp + Self::alpha(self.d_cutoff, dt) * (dx - dxp);
+        let cutoff = self.min_cutoff + self.beta * edx.abs();
+        let xf = xp + Self::alpha(cutoff, dt) * (x - xp);
+        self.prev = Some((xf, edx, t));
+        xf
+    }
+}
+
+// ===================================================================== constructor del trazo en vivo
+
+/// Construye un trazo a partir de muestras del lápiz. Las coordenadas de
+/// entrada son de pantalla (así el suavizado no depende del zoom); los
+/// puntos se guardan en coordenadas del mundo.
+pub struct InkBuilder {
+    s: InkSettings,
+    fx: OneEuro,
+    fy: OneEuro,
+    anchor: Option<Pos2>,
+    last: Option<(Pos2, f64)>,
+    sim_pressure: f32,
+    velocity: Vec2, // px/s, suavizada
+    base_width: f32,
+    view_origin: Vec2,
+    zoom: f32,
+    pub stroke: Stroke,
+}
+
+impl InkBuilder {
+    /// `width`: grosor en pantalla. `view_origin`/`zoom`: transformación
+    /// pantalla = view_origin + mundo * zoom.
+    pub fn new(s: &InkSettings, color: Color32, highlighter: bool, width: f32, view_origin: Vec2, zoom: f32) -> Self {
+        Self {
+            fx: OneEuro::new(s.min_cutoff(), s.beta()),
+            fy: OneEuro::new(s.min_cutoff(), s.beta()),
+            s: s.clone(),
+            anchor: None,
+            last: None,
+            sim_pressure: 0.6,
+            velocity: Vec2::ZERO,
+            base_width: width / zoom,
+            view_origin,
+            zoom,
+            stroke: Stroke { points: Vec::new(), color: color.to_array(), highlighter, cache: Default::default() },
+        }
+    }
+
+    /// Si el lienzo se mueve mientras se dibuja (gestos táctiles).
+    pub fn set_view(&mut self, view_origin: Vec2, zoom: f32) {
+        self.view_origin = view_origin;
+        self.zoom = zoom;
+    }
+
+    fn to_world(&self, p: Pos2) -> Pos2 {
+        ((p.to_vec2() - self.view_origin) / self.zoom).to_pos2()
+    }
+
+    /// Punto de entrada de cada muestra del lápiz.
+    ///
+    /// `x, y`: pantalla (puntos). `pressure`: 0..1 si el driver la da (la
+    /// tableta tiene 1024 niveles), `None` si viene como ratón. `t`: segundos.
+    pub fn pen_sample(&mut self, x: f32, y: f32, pressure: Option<f32>, t: f64) {
+        // 1. Filtro 1€
+        let f = pos2(self.fx.filter(x, t), self.fy.filter(y, t));
+
+        // 2. Estabilizador de cuerda: el pincel solo avanza cuando la cuerda se tensa.
+        let p = match (self.anchor, self.s.stabilizer) {
+            (Some(a), l) if l > 0.0 => {
+                let d = f - a;
+                let len = d.length();
+                if len > l { a + d * (1.0 - l / len) } else { a }
+            }
+            _ => f,
+        };
+        self.anchor = Some(p);
+
+        // 3. Descartar movimientos de menos de medio píxel (salvo el primero).
+        let (dist, dt) = match self.last {
+            Some((lp, lt)) => ((p - lp).length(), ((t - lt) as f32).max(1e-4)),
+            None => (0.0, 1.0),
+        };
+        if self.last.is_some() && dist < 0.5 {
+            return;
+        }
+
+        // 4. Presión → grosor
+        let speed = dist / dt; // px/s
+        if self.last.is_some() {
+            let v = (p - self.last.unwrap().0) / dt;
+            self.velocity = self.velocity * 0.6 + v * 0.4;
+        }
+        let pr = match pressure {
+            Some(pr) => pr.clamp(0.0, 1.0),
+            None if self.s.simulate_pressure && !self.stroke.highlighter => {
+                let vmax = lerp(6000.0, 800.0, self.s.speed_sensitivity.clamp(0.0, 1.0));
+                let target = 1.0 - (speed / vmax).min(1.0);
+                if self.last.is_some() {
+                    self.sim_pressure += (target - self.sim_pressure) * 0.25;
+                }
+                self.sim_pressure
+            }
+            None => 0.6,
+        };
+        let factor = if self.stroke.highlighter {
+            1.0
+        } else {
+            lerp(self.s.min_width, self.s.max_width, pr.powf(self.s.pressure_gamma.max(0.05)))
+        };
+
+        let w = self.to_world(p);
+        self.stroke.points.push(StrokePoint { x: w.x, y: w.y, w: self.base_width * factor });
+        self.stroke.cache = Default::default();
+        self.last = Some((p, t));
+    }
+
+    /// Puntos provisionales por delante del lápiz (no se guardan).
+    pub fn predicted(&self) -> Vec<StrokePoint> {
+        if !self.s.prediction || self.stroke.points.len() < 3 || self.velocity.length() < 60.0 {
+            return Vec::new();
+        }
+        let (lp, _) = self.last.unwrap();
+        let w = self.stroke.points.last().unwrap().w;
+        let ahead = self.velocity * (self.s.prediction_ms / 1000.0);
+        (1..=3)
+            .map(|k| {
+                let q = self.to_world(lp + ahead * (k as f32 / 3.0));
+                StrokePoint { x: q.x, y: q.y, w }
+            })
+            .collect()
+    }
+
+    pub fn finish(self) -> Option<Stroke> {
+        (!self.stroke.points.is_empty()).then_some(self.stroke)
+    }
+}
+
+// ===================================================================== geometría
+
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    pub p: Pos2,
+    /// Normal unitaria (a la izquierda del avance).
+    pub n: Vec2,
+    /// Mitad del grosor (mundo).
+    pub hw: f32,
+}
+
+/// Curva ya calculada de un trazo, en coordenadas del mundo.
+#[derive(Debug)]
+pub struct Geometry {
+    pub samples: Vec<Sample>,
+    pub bounds: Rect,
+    /// Zoom para el que se eligió la densidad de muestras.
+    pub built_zoom: f32,
+}
+
+/// Catmull-Rom centrípeta (α = 0,5) entre p1 y p2, algoritmo de Barry-Goldman.
+/// La variante centrípeta no hace bucles ni picos en curvas cerradas.
+fn catmull_rom(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, t: f32) -> Pos2 {
+    let knot = |a: Pos2, b: Pos2| (b - a).length().sqrt().max(1e-4);
+    let t0 = 0.0;
+    let t1 = t0 + knot(p0, p1);
+    let t2 = t1 + knot(p1, p2);
+    let t3 = t2 + knot(p2, p3);
+    let t = lerp(t1, t2, t);
+    let mix = |a: Pos2, b: Pos2, ta: f32, tb: f32| a + (b - a) * ((t - ta) / (tb - ta));
+    let a1 = mix(p0, p1, t0, t1);
+    let a2 = mix(p1, p2, t1, t2);
+    let a3 = mix(p2, p3, t2, t3);
+    let b1 = mix(a1, a2, t0, t2);
+    let b2 = mix(a2, a3, t1, t3);
+    mix(b1, b2, t1, t2)
+}
+
+/// Calcula la curva suave de un trazo. `spacing`: distancia entre muestras (mundo).
+pub fn build_geometry(points: &[StrokePoint], spacing: f32, zoom: f32) -> Geometry {
+    // Puntos útiles (sin duplicados)
+    let mut pts: Vec<StrokePoint> = Vec::with_capacity(points.len());
+    for q in points {
+        if pts.last().is_none_or(|l: &StrokePoint| (pos2(q.x, q.y) - pos2(l.x, l.y)).length() > 1e-3) {
+            pts.push(*q);
+        }
+    }
+    let mut centers: Vec<(Pos2, f32)> = Vec::new();
+    match pts.len() {
+        0 => {}
+        1 => centers.push((pos2(pts[0].x, pts[0].y), pts[0].w / 2.0)),
+        n => {
+            let at = |i: isize| -> Pos2 {
+                // Extremos reflejados para que la curva empiece y acabe en los puntos reales.
+                if i < 0 {
+                    let (a, b) = (pos2(pts[0].x, pts[0].y), pos2(pts[1].x, pts[1].y));
+                    a + (a - b)
+                } else if i as usize >= n {
+                    let (a, b) = (pos2(pts[n - 1].x, pts[n - 1].y), pos2(pts[n - 2].x, pts[n - 2].y));
+                    a + (a - b)
+                } else {
+                    pos2(pts[i as usize].x, pts[i as usize].y)
+                }
+            };
+            for i in 0..n - 1 {
+                let (p0, p1, p2, p3) = (at(i as isize - 1), at(i as isize), at(i as isize + 1), at(i as isize + 2));
+                let len = (p2 - p1).length();
+                let steps = ((len / spacing).ceil() as usize).clamp(1, 96);
+                for k in 0..steps {
+                    let t = k as f32 / steps as f32;
+                    // Suavizado del grosor (smoothstep) para que no haya escalones.
+                    let ts = t * t * (3.0 - 2.0 * t);
+                    centers.push((catmull_rom(p0, p1, p2, p3, t), lerp(pts[i].w, pts[i + 1].w, ts) / 2.0));
+                }
+            }
+            centers.push((pos2(pts[n - 1].x, pts[n - 1].y), pts[n - 1].w / 2.0));
+        }
+    }
+
+    // Normales por diferencias centradas
+    let mut samples = Vec::with_capacity(centers.len());
+    let mut bounds = Rect::NOTHING;
+    let mut last_n = vec2(0.0, -1.0);
+    for i in 0..centers.len() {
+        let a = centers[i.saturating_sub(1)].0;
+        let b = centers[(i + 1).min(centers.len() - 1)].0;
+        let tng = b - a;
+        let n = if tng.length_sq() > 1e-12 { tng.normalized().rot90() } else { last_n };
+        last_n = n;
+        let (p, hw) = centers[i];
+        bounds = bounds.union(Rect::from_center_size(p, Vec2::splat(hw * 2.0)));
+        samples.push(Sample { p, n, hw });
+    }
+    Geometry { samples, bounds, built_zoom: zoom }
+}
+
+// ===================================================================== malla
+
+pub struct Transform {
+    pub origin: Vec2,
+    pub zoom: f32,
+}
+
+impl Transform {
+    #[inline]
+    fn apply(&self, p: Pos2) -> Pos2 {
+        (self.origin + p.to_vec2() * self.zoom).to_pos2()
+    }
+}
+
+/// Anchura del borde suavizado (antialiasing), en píxeles de pantalla.
+const FEATHER: f32 = 1.0;
+
+/// Grosor interior/exterior y color de un punto, con el borde suavizado.
+/// Las líneas de menos de 1 px se pintan transparentes en proporción.
+#[inline]
+fn profile(hw_screen: f32, color: Color32) -> (f32, f32, Color32) {
+    if hw_screen * 2.0 < FEATHER {
+        (0.0, hw_screen + FEATHER * 0.5, color.gamma_multiply((hw_screen * 2.0 / FEATHER).max(0.15)))
+    } else {
+        (hw_screen - FEATHER * 0.5, hw_screen + FEATHER * 0.5, color)
+    }
+}
+
+/// Abanico circular (remate redondo o unión) con borde suavizado.
+fn fan(mesh: &mut Mesh, c: Pos2, start: Vec2, sweep: f32, inner: f32, outer: f32, col: Color32) {
+    let segs = ((outer * sweep / 2.5).ceil() as usize).clamp(4, 48);
+    let base = mesh.vertices.len() as u32;
+    mesh.colored_vertex(c, col);
+    let a0 = start.y.atan2(start.x);
+    for k in 0..=segs {
+        let a = a0 + sweep * k as f32 / segs as f32;
+        let d = vec2(a.cos(), a.sin());
+        mesh.colored_vertex(c + d * inner, col);
+        mesh.colored_vertex(c + d * outer, Color32::TRANSPARENT);
+    }
+    for k in 0..segs as u32 {
+        let i = base + 1 + 2 * k;
+        mesh.add_triangle(base, i, i + 2);
+        mesh.add_triangle(i, i + 1, i + 3);
+        mesh.add_triangle(i, i + 3, i + 2);
+    }
+}
+
+/// Añade el trazo a `mesh` en coordenadas de pantalla.
+/// Coste lineal en el nº de muestras visibles; nada se recalcula aquí.
+pub fn emit(geom: &Geometry, mesh: &mut Mesh, xf: &Transform, color: Color32, round_joins: bool) {
+    let s = &geom.samples;
+    if s.is_empty() {
+        return;
+    }
+    if s.len() == 1 {
+        let (inner, outer, col) = profile(s[0].hw * xf.zoom, color);
+        fan(mesh, xf.apply(s[0].p), vec2(1.0, 0.0), TAU, inner, outer, col);
+        return;
+    }
+
+    // Nivel de detalle: con poco zoom, saltar muestras a menos de 1 px.
+    let min_step = 1.0 / xf.zoom;
+    mesh.reserve_vertices(s.len() * 4);
+    mesh.reserve_triangles(s.len() * 6);
+
+    let mut prev: Option<(u32, Vec2)> = None;
+    let mut last_kept = s[0].p;
+    for (i, smp) in s.iter().enumerate() {
+        let is_end = i == 0 || i + 1 == s.len();
+        if !is_end && (smp.p - last_kept).length() < min_step {
+            continue;
+        }
+        last_kept = smp.p;
+        let c = xf.apply(smp.p);
+        let (inner, outer, col) = profile(smp.hw * xf.zoom, color);
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(c + smp.n * outer, Color32::TRANSPARENT);
+        mesh.colored_vertex(c + smp.n * inner, col);
+        mesh.colored_vertex(c - smp.n * inner, col);
+        mesh.colored_vertex(c - smp.n * outer, Color32::TRANSPARENT);
+        if let Some((pb, pn)) = prev {
+            for k in 0..3 {
+                mesh.add_triangle(pb + k, pb + k + 1, base + k);
+                mesh.add_triangle(pb + k + 1, base + k + 1, base + k);
+            }
+            // Giro brusco con trazo grueso: unión redonda para tapar el pliegue.
+            if round_joins && outer > 2.0 && pn.dot(smp.n) < 0.8 {
+                fan(mesh, c, smp.n, TAU, inner, outer, col);
+            }
+        }
+        prev = Some((base, smp.n));
+    }
+
+    // Remates redondos en los extremos.
+    let (first, last) = (s[0], s[s.len() - 1]);
+    let (i0, o0, c0) = profile(first.hw * xf.zoom, color);
+    fan(mesh, xf.apply(first.p), first.n, PI, i0, o0, c0);
+    let (i1, o1, c1) = profile(last.hw * xf.zoom, color);
+    fan(mesh, xf.apply(last.p), -last.n, PI, i1, o1, c1);
+}
+
+// ===================================================================== tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_euro_removes_jitter_when_still() {
+        let mut f = OneEuro::new(1.0, 0.007);
+        let mut out = 0.0;
+        for k in 0..200 {
+            let noise = if k % 2 == 0 { 2.0 } else { -2.0 };
+            out = f.filter(100.0 + noise, k as f64 / 133.0);
+        }
+        assert!((out - 100.0).abs() < 0.6, "salida {out}");
+    }
+
+    #[test]
+    fn one_euro_follows_fast_motion() {
+        // Movimiento rápido: con beta alta el retraso debe ser pequeño.
+        let mut f = OneEuro::new(1.0, 0.02);
+        let mut out = 0.0;
+        for k in 0..133 {
+            out = f.filter(k as f32 * 15.0, k as f64 / 133.0); // 2000 px/s
+        }
+        let lag = 132.0 * 15.0 - out;
+        assert!(lag < 25.0, "retraso {lag} px");
+    }
+
+    #[test]
+    fn catmull_rom_passes_through_control_points() {
+        let (p0, p1, p2, p3) = (pos2(0.0, 0.0), pos2(10.0, 0.0), pos2(20.0, 5.0), pos2(30.0, 5.0));
+        assert!((catmull_rom(p0, p1, p2, p3, 0.0) - p1).length() < 1e-3);
+        assert!((catmull_rom(p0, p1, p2, p3, 1.0) - p2).length() < 1e-3);
+    }
+
+    #[test]
+    fn geometry_is_dense_and_normals_are_unit() {
+        let pts: Vec<StrokePoint> = (0..10).map(|i| StrokePoint { x: i as f32 * 10.0, y: (i as f32).sin() * 10.0, w: 4.0 }).collect();
+        let g = build_geometry(&pts, 1.0, 1.0);
+        assert!(g.samples.len() >= 90);
+        assert!(g.samples.iter().all(|s| (s.n.length() - 1.0).abs() < 1e-3));
+        let first = g.samples.first().unwrap().p;
+        let last = g.samples.last().unwrap().p;
+        assert!((first - pos2(0.0, 0.0)).length() < 1e-3);
+        assert!((last - pos2(90.0, 9.0_f32.sin() * 10.0)).length() < 1e-3);
+    }
+
+    #[test]
+    fn outline_width_matches_stroke() {
+        let pts = [StrokePoint { x: 0.0, y: 0.0, w: 10.0 }, StrokePoint { x: 100.0, y: 0.0, w: 10.0 }];
+        let g = build_geometry(&pts, 2.0, 1.0);
+        let mut m = Mesh::default();
+        emit(&g, &mut m, &Transform { origin: Vec2::ZERO, zoom: 1.0 }, Color32::BLACK, true);
+        assert!(m.is_valid());
+        // Los vértices opacos quedan a 5 - 0,5 px del eje; los del borde, a 5,5.
+        let max_y = m.vertices.iter().map(|v| v.pos.y.abs()).fold(0.0, f32::max);
+        assert!((max_y - 5.5).abs() < 1e-3, "{max_y}");
+        let opaque_max = m.vertices.iter().filter(|v| v.color.a() == 255).map(|v| v.pos.y.abs()).fold(0.0, f32::max);
+        assert!((opaque_max - 4.5).abs() < 1e-3, "{opaque_max}");
+    }
+
+    #[test]
+    fn single_point_is_a_dot() {
+        let g = build_geometry(&[StrokePoint { x: 5.0, y: 5.0, w: 6.0 }], 1.0, 1.0);
+        let mut m = Mesh::default();
+        emit(&g, &mut m, &Transform { origin: Vec2::ZERO, zoom: 2.0 }, Color32::RED, true);
+        assert!(m.is_valid() && !m.indices.is_empty());
+    }
+
+    #[test]
+    fn builder_simulates_pressure_and_stabilizes() {
+        let s = InkSettings { stabilizer: 20.0, ..Default::default() };
+        let mut b = InkBuilder::new(&s, Color32::BLACK, false, 4.0, Vec2::ZERO, 1.0);
+        for k in 0..100 {
+            b.pen_sample(k as f32 * 3.0, 0.0, None, k as f64 / 133.0);
+        }
+        let st = b.finish().unwrap();
+        // La cuerda hace que el trazo termine ~20 px por detrás del lápiz.
+        let end = st.points.last().unwrap().x;
+        assert!(end < 297.0 - 15.0, "fin {end}");
+        assert!(st.points.iter().all(|p| p.w > 0.0));
+    }
+
+    #[test]
+    fn real_pressure_changes_width() {
+        let s = InkSettings::default();
+        let mut b = InkBuilder::new(&s, Color32::BLACK, false, 10.0, Vec2::ZERO, 1.0);
+        b.pen_sample(0.0, 0.0, Some(0.0), 0.0);
+        b.pen_sample(10.0, 0.0, Some(1.0), 0.01);
+        let st = b.finish().unwrap();
+        assert!((st.points[0].w - 10.0 * s.min_width).abs() < 1e-3);
+        assert!((st.points[1].w - 10.0 * s.max_width).abs() < 1e-3);
+    }
+
+    /// Comparación de rendimiento con el método anterior (segmentos + círculos
+    /// teselados por egui). Ejecutar con:
+    /// `cargo test --release -p pizarra bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_old_vs_new() {
+        use eframe::egui::epaint::{Shape, Stroke as EStroke, TessellationOptions, Tessellator};
+        use std::time::Instant;
+
+        // 1500 trazos de 250 puntos (≈ una página muy llena).
+        let strokes: Vec<Vec<StrokePoint>> = (0..1500)
+            .map(|s| {
+                let (ox, oy) = ((s % 40) as f32 * 30.0, (s / 40) as f32 * 25.0);
+                (0..250)
+                    .map(|i| {
+                        let t = i as f32 * 0.08;
+                        StrokePoint { x: ox + t * 4.0, y: oy + (t * 1.7 + s as f32).sin() * 8.0, w: 2.0 + (t * 0.9).sin().abs() * 2.0 }
+                    })
+                    .collect()
+            })
+            .collect();
+        let frames = 10;
+
+        // Antes: un segmento y un círculo por punto, teselado por egui cada frame.
+        let mut tess = Tessellator::new(2.0, TessellationOptions::default(), [1, 1], vec![]);
+        let t = Instant::now();
+        let mut old_tris = 0;
+        for _ in 0..frames {
+            let mut mesh = Mesh::default();
+            for st in &strokes {
+                for w in st.windows(2) {
+                    let (a, b) = (pos2(w[0].x, w[0].y), pos2(w[1].x, w[1].y));
+                    tess.tessellate_shape(Shape::line_segment([a, b], EStroke::new(w[1].w, Color32::BLACK)), &mut mesh);
+                    tess.tessellate_shape(Shape::circle_filled(b, w[1].w / 2.0, Color32::BLACK), &mut mesh);
+                }
+            }
+            old_tris = mesh.indices.len() / 3;
+        }
+        let old_ms = t.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+
+        // Ahora: curva calculada una vez (caché) + malla por frame.
+        let t = Instant::now();
+        let geoms: Vec<Geometry> = strokes.iter().map(|p| build_geometry(p, 1.5, 1.0)).collect();
+        let build_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let xf = Transform { origin: vec2(3.0, 7.0), zoom: 1.0 };
+        let t = Instant::now();
+        let mut new_tris = 0;
+        for _ in 0..frames {
+            let mut mesh = Mesh::default();
+            for g in &geoms {
+                emit(g, &mut mesh, &xf, Color32::BLACK, true);
+            }
+            new_tris = mesh.indices.len() / 3;
+        }
+        let new_ms = t.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+
+        println!("\n== 1500 trazos × 250 puntos ==");
+        println!("antes: {old_ms:7.2} ms/frame  ({old_tris} triángulos)");
+        println!("ahora: {new_ms:7.2} ms/frame  ({new_tris} triángulos) + {build_ms:.1} ms una sola vez para la caché");
+        println!("mejora: ×{:.1}", old_ms / new_ms);
+    }
+}
