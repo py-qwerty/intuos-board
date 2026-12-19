@@ -1210,13 +1210,13 @@ mod node_tests {
         doc.items.push(Item::Node(caja));
 
         let s = String::from_utf8_lossy(&render(&doc).unwrap()).into_owned();
-        let paper = s.find("/PzGS255 gs 1.000 0.925 0.510 rg").expect("el papel amarillo, opaco");
+        let paper = s.find("/PzGS255 gs 1.000 0.941 0.620 rg").expect("el papel amarillo, opaco");
         let ink = s.find("/PzGS255 gs 0.784 0.000 0.000 rg").expect("el trazo rojo");
         assert!(paper < ink, "el trazo va encima de su nota");
-        assert!(s.contains("/PzGS9 gs 0.000 0.000 0.000 rg"), "sombra translúcida");
-        assert!(s.contains(" cm\n/PzGS255 gs 0.227 0.188 0.094 rg\nBT"), "texto girado con la nota");
+        assert!(s.contains("/PzGS13 gs 0.000 0.000 0.000 rg"), "sombra translúcida");
+        assert!(s.contains(" cm\n/PzGS255 gs 0.102 0.102 0.102 rg\nBT"), "texto girado con la nota");
         assert!(s.contains("/PzGS102 gs 0.000 0.784 0.000 rg") && s.contains("/PzGS128 gs 0.000 0.000 0.000 RG"), "opacidades de relleno y borde");
-        for a in [9, 102, 128, 255] {
+        for a in [13, 102, 128, 255] {
             assert!(s.contains(&format!("/PzGS{a} << /ca {:.3}", a as f32 / 255.0)), "falta el estado gráfico de {a}");
         }
     }

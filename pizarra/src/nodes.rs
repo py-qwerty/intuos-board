@@ -193,7 +193,7 @@ impl Node {
                 // se lea también sobre un lienzo negro. La letra, algo mayor,
                 // como cuando se escribe a mano.
                 let [r, g, b] = NOTE_PAPERS[0];
-                n.stroke = [58, 48, 24, 255];
+                n.stroke = [26, 26, 26, 255];
                 n.fill = Some([r, g, b, 255]);
                 n.line_width = 1.5;
                 n.text_size = 18.0;
@@ -324,7 +324,7 @@ impl Node {
                 TextArea { rect: Rect::from_min_max(r.min + vec2(pad, pad), pos2(r.max.x - pad, r.max.y - 2.0 * a)), center_h: true, center_v: true }
             }
             // En la nota, por debajo de la franja del adhesivo.
-            NodeKind::Note => TextArea { rect: Rect::from_min_max(pos2(r.min.x + pad, r.min.y + note_band(r)), r.max - vec2(pad, pad)), center_h: true, center_v: true },
+            NodeKind::Note => TextArea { rect: r.shrink(pad.max(10.0_f32.min(r.width() / 6.0))), center_h: true, center_v: true },
             _ => TextArea { rect: r.shrink(pad), center_h: true, center_v: true },
         }
     }
@@ -390,11 +390,6 @@ fn document_wave(r: Rect) -> f32 {
     (r.height() * 0.1).min(14.0)
 }
 
-/// Alto de la franja del adhesivo de una nota.
-fn note_band(r: Rect) -> f32 {
-    (r.height() * 0.16).min(30.0)
-}
-
 /// El color `c` oscurecido: `k` = 1 lo deja igual, 0 lo deja negro.
 fn shade(c: [u8; 4], k: f32) -> [u8; 4] {
     let f = |v: u8| (v as f32 * k).round().clamp(0.0, 255.0) as u8;
@@ -409,54 +404,75 @@ pub fn rotate_about(p: Pos2, c: Pos2, a: f32) -> Pos2 {
     pos2(c.x + k * d.x - s * d.y, c.y + s * d.x + k * d.y)
 }
 
-/// Nota adhesiva "de verdad": sombra suave, papel con la esquina de abajo a
-/// la derecha levantada y, arriba, la franja algo más oscura del adhesivo.
+/// Nota adhesiva "de verdad", como un pósit pegado en la pared:
+/// - el papel es algo más claro arriba (le da la luz) y más intenso abajo,
+///   donde se separa un poco de la pared;
+/// - la sombra cae sobre todo por debajo, y algo más en la esquina de abajo a
+///   la derecha, que está levantada;
+/// - sin borde oscuro: el papel se distingue por el color y la sombra.
+///
+/// El degradado se hace con capas casi transparentes que se solapan (cada
+/// una empieza un poco más abajo y llega hasta el borde inferior). Así no se
+/// ven costuras entre franjas y sale igual en pantalla que en el PDF.
 fn note_paths(n: &Node, paper: [u8; 4]) -> Vec<PathDraw> {
     let r = n.rect();
     let c = r.center();
     let flat = |pts: Vec<Pos2>, fill: [u8; 4], hub: Option<Pos2>| PathDraw { pts, closed: true, fill: Some(fill), stroke: None, width: 0.0, dashed: false, hub };
     let mut out = Vec::new();
-    // Sombra: varias capas casi transparentes, cada una un poco mayor y más
-    // abajo. Sumadas dan un borde difuminado (sin texturas ni desenfoques,
-    // así sale igual en pantalla y en el PDF). Solo si el papel es opaco.
-    if paper[3] > 200 {
-        for k in 0..5 {
-            let grow = k as f32 * 1.6;
-            let s = r.expand(grow).translate(vec2(0.5, 2.5));
-            out.push(flat(vec![s.left_top(), s.right_top(), s.right_bottom(), s.left_bottom()], [0, 0, 0, 9], Some(s.center())));
+    let (w, h) = (r.width(), r.height());
+    // La esquina de abajo a la derecha sube un poco (levantada) y el borde
+    // de abajo se curva hacia ella.
+    let lift = (h * 0.035).clamp(1.5, 6.0);
+    let bottom: Vec<Pos2> = (0..=16)
+        .map(|k| {
+            let t = k as f32 / 16.0; // 0 = derecha, 1 = izquierda
+            let x = r.max.x - t * w;
+            // Sube hacia la derecha con una curva suave (cuadrática).
+            let y = r.max.y - lift * (1.0 - t) * (1.0 - t);
+            pos2(x, y)
+        })
+        .collect();
+    let opaque = paper[3] > 200;
+    // Sombra: varias capas muy transparentes, cada una algo más ancha y más
+    // baja, que solo asoman por debajo del papel.
+    if opaque {
+        for k in 0..7 {
+            let k = k as f32;
+            let top = r.min.y + h * 0.45;
+            let pts = vec![
+                pos2(r.min.x + 3.0 - k * 0.3, top),
+                pos2(r.max.x - 3.0 + k * 0.5, top),
+                pos2(r.max.x + 1.0 + k * 0.9, r.max.y + 1.0 + k * 1.3),
+                pos2(r.min.x + 1.0 - k * 0.4, r.max.y + 2.0 + k * 0.9),
+            ];
+            out.push(flat(pts, [0, 0, 0, 13], Some(pos2(c.x, r.min.y + h * 0.7))));
         }
     }
-    // Papel: la esquina de abajo a la derecha no llega al pico; se recoge en
-    // una curva suave (está levantada).
-    let q = (r.width().min(r.height()) * 0.16).min(26.0);
-    let (a, b) = (pos2(r.max.x, r.max.y - q), pos2(r.max.x - q, r.max.y));
-    // Curva de `a` a `b` tirando hacia `ctrl` (Bézier cuadrática).
-    let curve = |ctrl: Pos2, steps: usize| -> Vec<Pos2> {
-        (0..=steps)
-            .map(|k| {
-                let t = k as f32 / steps as f32;
-                let u = 1.0 - t;
-                pos2(u * u * a.x + 2.0 * u * t * ctrl.x + t * t * b.x, u * u * a.y + 2.0 * u * t * ctrl.y + t * t * b.y)
-            })
-            .collect()
+    // Papel, aclarado hacia el blanco: es el color de la parte de arriba.
+    let mix = |a: [u8; 4], b: [u8; 3], t: f32| -> [u8; 4] {
+        let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+        [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2]), a[3]]
     };
-    let inner = pos2(r.max.x - q * 0.78, r.max.y - q * 0.78);
     let mut body = vec![r.left_top(), r.right_top()];
-    body.extend(curve(pos2(r.max.x - q * 0.2, r.max.y - q * 0.2), 8));
-    body.push(r.left_bottom());
-    let edge = shade(paper, 0.82);
-    out.push(PathDraw { pts: body, closed: true, fill: Some(paper), stroke: Some(edge), width: 0.6, dashed: false, hub: Some(c) });
-    // Franja del adhesivo: el mismo papel, un poco más oscuro.
-    let band = Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + note_band(r)));
-    out.push(flat(vec![band.left_top(), band.right_top(), band.right_bottom(), band.left_bottom()], shade(paper, 0.93), Some(band.center())));
-    // El pico levantado: se ve el reverso del papel, en sombra.
-    let mut curl = curve(pos2(r.max.x - q * 0.2, r.max.y - q * 0.2), 8);
-    let mut back = curve(inner, 8);
-    back.reverse();
-    back.pop();
-    back.remove(0);
-    curl.extend(back);
-    out.push(PathDraw { pts: curl, closed: true, fill: Some(shade(paper, 0.86)), stroke: Some(edge), width: 0.6, dashed: false, hub: None });
+    body.extend(bottom.iter().copied());
+    out.push(flat(body, mix(paper, [255, 255, 255], 0.22), Some(c)));
+    // Degradado: capas del color del papel algo más oscuro, cada vez más abajo.
+    let deep = shade(paper, 0.9);
+    let layers = 10;
+    for k in 0..layers {
+        let y = r.min.y + h * (0.08 + 0.9 * k as f32 / layers as f32);
+        if y >= r.max.y - lift - 1.0 {
+            break;
+        }
+        let mut pts = vec![pos2(r.min.x, y), pos2(r.max.x, y)];
+        pts.extend(bottom.iter().copied());
+        out.push(flat(pts, [deep[0], deep[1], deep[2], if opaque { 30 } else { deep[3] / 8 }], Some(pos2(c.x, (y + r.max.y) / 2.0))));
+    }
+    // Un filo muy suave, solo para que el papel no se funda con un fondo claro.
+    let mut edge = vec![r.left_top(), r.right_top()];
+    edge.extend(bottom.iter().copied());
+    let e = shade(paper, 0.8);
+    out.push(PathDraw { pts: edge, closed: true, fill: None, stroke: Some([e[0], e[1], e[2], 70]), width: 0.5, dashed: false, hub: None });
     // Todo girado lo que diga la nota.
     let ang = n.rotation();
     if ang != 0.0 {
@@ -1522,11 +1538,23 @@ mod tests {
         let n = Node::new(7, NodeKind::Note, pos2(0.0, 0.0), [0, 0, 0, 255]);
         assert_eq!((n.rect[2], n.rect[3]), (150.0, 150.0), "cuadrada");
         assert_eq!(n.fill, Some([255, 236, 130, 255]));
-        let paths = node_paths(&n);
-        // Sombra (capas translúcidas negras), papel, franja más oscura y pico.
-        assert!(paths.iter().filter(|p| p.fill == Some([0, 0, 0, 9])).count() >= 3);
-        assert!(paths.iter().any(|p| p.fill == n.fill));
-        assert!(paths.iter().any(|p| p.fill == Some(shade(n.fill.unwrap(), 0.93))));
+        // (Sin giro, para poder medir en horizontal y vertical.)
+        let paths = node_paths(&Node { tilt: 0.0, ..n.clone() });
+        // Sombra (capas translúcidas negras), papel aclarado arriba y capas
+        // del degradado, más intensas hacia abajo.
+        assert!(paths.iter().filter(|p| p.fill == Some([0, 0, 0, 13])).count() >= 3);
+        assert!(paths.iter().any(|p| p.fill == Some([255, 240, 158, 255])), "papel claro arriba");
+        let deep = shade(n.fill.unwrap(), 0.9);
+        let layers: Vec<_> = paths.iter().filter(|p| p.fill == Some([deep[0], deep[1], deep[2], 30])).collect();
+        assert!(layers.len() >= 6, "degradado en capas");
+        // Cada capa empieza más abajo que la anterior y todas llegan al pie.
+        let tops: Vec<f32> = layers.iter().map(|p| p.pts[0].y).collect();
+        assert!(tops.windows(2).all(|w| w[0] < w[1]));
+        assert!(layers.iter().all(|p| p.pts.iter().any(|q| (q.y - n.rect().max.y).abs() < 0.01)));
+        // La esquina de abajo a la derecha está levantada: no llega al pie.
+        let body = paths.iter().find(|p| p.fill == Some([255, 240, 158, 255])).unwrap();
+        let br = body.pts.iter().filter(|q| (q.x - n.rect().max.x).abs() < 0.01).map(|q| q.y).fold(f32::MIN, f32::max);
+        assert!(br < n.rect().max.y - 1.0, "{br}");
         // Girar: un punto a la derecha del centro baja con un giro horario.
         let p = rotate_about(pos2(10.0, 0.0), pos2(0.0, 0.0), std::f32::consts::FRAC_PI_2);
         assert!(p.x.abs() < 1e-4 && (p.y - 10.0).abs() < 1e-4);

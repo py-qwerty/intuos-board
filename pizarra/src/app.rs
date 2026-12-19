@@ -226,6 +226,7 @@ pub struct Pizarra {
 
 impl Pizarra {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::install_fonts(&cc.egui_ctx);
         let mut app = Self {
             doc: Doc::default(),
             undo: Vec::new(),

@@ -735,7 +735,7 @@ impl Pizarra {
     fn node_galley(&self, painter: &egui::Painter, origin: Pos2, n: &Node, text: &str) -> (Arc<egui::Galley>, Pos2) {
         let area = n.text_area();
         let r = self.world_rect_to_screen(origin, area.rect);
-        let font = FontId::proportional(n.text_size * self.zoom);
+        let font = if n.is_note() { theme::hand_font(n.text_size * self.zoom) } else { FontId::proportional(n.text_size * self.zoom) };
         let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, rgba(n.text_color()), r.width().max(1.0));
         if area.center_h {
             job.halign = egui::Align::Center;
@@ -954,7 +954,8 @@ impl Pizarra {
         };
         let area = n.text_area();
         let r = self.world_rect_to_screen(origin, area.rect);
-        let font = FontId::proportional((n.text_size * self.zoom).max(6.0));
+        let size = (n.text_size * self.zoom).max(6.0);
+        let font = if n.is_note() { theme::hand_font(size) } else { FontId::proportional(size) };
         let mut text = n.text.clone();
         let focus = std::mem::take(&mut self.nodes.focus_edit);
         // Alto del texto actual, para centrarlo en vertical como quedará luego.

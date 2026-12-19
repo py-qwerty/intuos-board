@@ -280,3 +280,54 @@ pub fn chip(painter: &Painter, at: Pos2, text: &str, g: Glass, dot: Option<Color
     painter.galley(rect.min + pad + vec2(extra, 0.0), galley, g.fg());
     rect
 }
+
+/// Familia de letra "a mano" (la de las notas adhesivas).
+pub const HAND: &str = "mano";
+
+/// Letra a mano del tamaño `size`.
+pub fn hand_font(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name(HAND.into()))
+}
+
+/// Carga la letra a mano del sistema (Chalkboard SE, la de "pizarra" de
+/// macOS) como familia propia. Si no está, la familia usa la letra normal,
+/// así la app nunca se queda sin letra (egui se cierra si se le pide una
+/// familia que no existe).
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut family = Vec::new();
+    for path in ["/System/Library/Fonts/Supplemental/ChalkboardSE.ttc", "/System/Library/Fonts/Supplemental/Chalkboard.ttc"] {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(HAND.into(), std::sync::Arc::new(egui::FontData { index: 0, ..egui::FontData::from_owned(bytes) }));
+            family.push(HAND.to_owned());
+            break;
+        }
+    }
+    family.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default());
+    fonts.families.insert(egui::FontFamily::Name(HAND.into()), family);
+    ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// La letra a mano se carga y no es la normal: el mismo texto ocupa
+    /// distinto ancho. (Si el sistema no la tuviera, la familia existe igual.)
+    #[test]
+    fn hand_font_loads() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut widths = (0.0, 0.0);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let p = ui.painter();
+            let a = p.layout_no_wrap("Revisar reglas".into(), hand_font(20.0), Color32::BLACK).size().x;
+            let b = p.layout_no_wrap("Revisar reglas".into(), FontId::proportional(20.0), Color32::BLACK).size().x;
+            widths = (a, b);
+        });
+        out.textures_delta.clear();
+        if std::path::Path::new("/System/Library/Fonts/Supplemental/ChalkboardSE.ttc").exists() {
+            assert!((widths.0 - widths.1).abs() > 1.0, "{widths:?}");
+        }
+    }
+}
