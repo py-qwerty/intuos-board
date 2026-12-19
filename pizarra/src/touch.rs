@@ -188,6 +188,9 @@ pub struct TouchPad {
     /// Paso de deslizar (fracción de la tableta).
     pub swipe_step: f32,
     pub last_raw: Vec<u8>,
+    /// Con el detector de botones abierto: paquetes que no son solo dedos
+    /// (botones o desconocidos), con su hora, para analizarlos.
+    pub capture: Option<Vec<(Instant, Vec<u8>)>>,
     pub fingers: usize,
     /// Píxeles de pantalla por recorrido completo de la tableta.
     pub sensitivity: f32,
@@ -200,7 +203,7 @@ impl TouchPad {
         let st = status.clone();
         thread::spawn(move || reader_loop(tx, st, ctx));
         Self { rx, status, prev: BTreeMap::new(), session: Session::default(), tracks: BTreeMap::new(), tap_slots: Default::default(), tap_broken: false, multi_enabled: false, palms: Default::default(),
-            big_streak: BTreeMap::new(), palm: PalmFilter::default(), palm_count: 0, last_active: Vec::new(), debug: Vec::new(), unknown: Default::default(), packets: 0, buttons: 0, mode: "—", swipe_step: 0.12, last_raw: Vec::new(), fingers: 0, sensitivity: 2400.0 }
+            big_streak: BTreeMap::new(), palm: PalmFilter::default(), palm_count: 0, last_active: Vec::new(), debug: Vec::new(), unknown: Default::default(), packets: 0, buttons: 0, mode: "—", swipe_step: 0.12, last_raw: Vec::new(), capture: None, fingers: 0, sensitivity: 2400.0 }
     }
 
     pub fn status(&self) -> u8 {
@@ -222,9 +225,15 @@ impl TouchPad {
                 if let Some(b) = buttons_of(&frame.raw) {
                     self.buttons = b;
                 }
-                if is_unknown(&frame.raw) {
+                let unknown = is_unknown(&frame.raw);
+                if unknown {
                     self.unknown.push_front((frame.t, frame.raw.clone()));
                     self.unknown.truncate(6);
+                }
+                if let Some(cap) = &mut self.capture {
+                    if unknown || buttons_of(&frame.raw).is_some() {
+                        cap.push((frame.t, frame.raw.clone()));
+                    }
                 }
                 self.last_raw = frame.raw;
             }
@@ -597,7 +606,7 @@ mod tests {
             buttons: 0,
             mode: "—",
             swipe_step: 0.12,
-            last_raw: Vec::new(),
+            last_raw: Vec::new(), capture: None,
             fingers: 0,
             sensitivity: 2400.0,
         };
@@ -803,7 +812,7 @@ mod replay {
             buttons: 0,
             mode: "—",
             swipe_step: 0.12,
-            last_raw: Vec::new(),
+            last_raw: Vec::new(), capture: None,
             fingers: 0,
             sensitivity: 2400.0,
         };

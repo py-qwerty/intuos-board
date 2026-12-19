@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 mod shapes_ui;
+mod buttons_ui;
 
 const PALETTE: [Color32; 7] = [
     Color32::from_rgb(28, 28, 30),
@@ -86,6 +87,7 @@ enum Popup {
     Ink,
     Projects,
     Tip,
+    Buttons,
     Shape,
 }
 
@@ -125,6 +127,8 @@ enum DragOp {
 }
 
 pub struct Pizarra {
+    /// Detector guiado de los botones de la tableta.
+    btn: buttons_ui::ButtonDetector,
     doc: Doc,
     undo: Vec<Doc>,
     redo: Vec<Doc>,
@@ -254,6 +258,7 @@ impl Pizarra {
             pdf: Default::default(),
             file: None,
             pm: ProjectsUi::default(),
+            btn: Default::default(),
             dirty: false,
             last_autosave: 0.0,
             status: None,
@@ -635,6 +640,7 @@ impl Pizarra {
             Popup::Ink => self.ink_popup(ctx, popup_pos),
             Popup::Projects => self.projects_popup(ctx, now),
             Popup::Tip => self.tip_popup(ctx),
+            Popup::Buttons => self.buttons_popup(ctx),
             Popup::Shape => self.shape_popup(ctx),
             Popup::None => {}
         }
@@ -1028,6 +1034,9 @@ impl Pizarra {
                     ui.label(egui::RichText::new("Táctil de la tableta").size(12.0).color(g.dim()));
                     ui.add(egui::Slider::new(&mut self.ink.touch_sensitivity, 500.0..=8000.0).logarithmic(true).show_value(false).text("sensibilidad"));
                     ui.checkbox(&mut self.debug, "Modo debug (tecla D)");
+                    if item(ui, "Detectar botones de la tableta…", "") {
+                        self.start_button_detector();
+                    }
                 });
             });
     }
@@ -2736,6 +2745,11 @@ impl eframe::App for Pizarra {
         self.handle_global_input(&ctx, now, center, view_w);
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas(ui, now));
         self.floating_ui(&ctx, now, center, view_w);
+        // Si el detector de botones se cerró por fuera (Esc, clic en el
+        // lienzo), se guarda igualmente lo capturado.
+        if self.popup != Popup::Buttons && self.touch.capture.is_some() {
+            self.finish_detector();
+        }
         // La flecha del ratón desaparece en cuanto se usa la tableta (lápiz o
         // táctil) y no vuelve hasta que se mueva el ratón o el trackpad del Mac.
         // Con la cruz del zoom visible tampoco se ve.

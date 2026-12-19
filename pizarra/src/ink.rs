@@ -93,6 +93,9 @@ pub struct InkSettings {
     pub end_taper: f32,
     /// Tipo de punta.
     pub tip: Tip,
+    /// Botones de la tableta detectados: bit (máscara) de cada botón, en el
+    /// orden en que se pulsaron en el detector (0 = sin detectar).
+    pub tablet_buttons: [u8; 4],
     /// Distancia entre muestras de la curva, en píxeles de pantalla.
     pub curve_spacing: f32,
     /// Sin sincronía vertical: menos latencia (se aplica al reiniciar).
@@ -156,6 +159,7 @@ impl Default for InkSettings {
             finish_to_pen: true,
             end_taper: 0.25,
             tip: Tip::Pen,
+            tablet_buttons: [0; 4],
             curve_spacing: 1.5,
             low_latency: false,
             show_perf: false,
