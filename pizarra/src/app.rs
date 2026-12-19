@@ -677,8 +677,14 @@ impl Pizarra {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Trazo").size(15.0).strong().color(g.fg()));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if g.text_button(ui, "Restablecer").clicked() {
+                            if g.text_button(ui, "Restablecer").on_hover_text("Vuelve a los valores de fábrica").clicked() {
                                 self.ink = InkSettings::default();
+                            }
+                            if g.text_button(ui, "Como iPad")
+                                .on_hover_text("Poco suavizado y predicción para tapar el retraso (como el Apple Pencil); el trazo acaba justo en la punta, con un final afinado. No toca los ajustes de la tableta.")
+                                .clicked()
+                            {
+                                self.ink.apply_ipad_preset();
                             }
                         });
                     });
@@ -741,6 +747,8 @@ impl Pizarra {
                         .on_hover_text("Un dedo mide unos 8-10; la palma 12 o más. Bájalo si la palma aún cuenta como dedo.");
 
                     section(ui, "Latencia y calidad");
+                    ui.add(egui::Slider::new(&mut self.ink.end_taper, 0.0..=1.0).text("afinado al final"))
+                        .on_hover_text("Cuánto se estrecha el final del trazo al levantar el lápiz (como el «Taper» de Procreate). 0 = sin afinar.");
                     ui.checkbox(&mut self.ink.finish_to_pen, "Terminar el trazo justo donde levanto el lápiz")
                         .on_hover_text("El suavizado va un poco por detrás de la punta. Con esto se completa el final al levantar. Si aun así se corta, baja el «suavizado».");
                     ui.checkbox(&mut self.ink.prediction, "Predicción (dibuja por delante del lápiz)");
@@ -2623,7 +2631,8 @@ fn preview_stroke(p: &egui::Painter, rect: Rect, s: &InkSettings, color: Color32
         k = k.wrapping_mul(1_103_515_245).wrapping_add(12_345);
         let jitter = ((k >> 16) % 100) as f32 / 100.0 - 0.5;
         let y = rect.height() / 2.0 + (u * 11.0).sin() * 22.0 + jitter * 2.5;
-        b.pen_sample(x, y, None, t);
+        // El constructor trabaja en coordenadas de pantalla.
+        b.pen_sample(rect.min.x + x, rect.min.y + y, None, t);
         t += 1.0 / 133.0;
         x += speed / 133.0;
     }

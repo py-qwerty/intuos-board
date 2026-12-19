@@ -49,6 +49,9 @@ pub struct InkSettings {
     /// Al levantar el lápiz, completar el trazo hasta donde está de verdad la
     /// punta (el suavizado va un poco por detrás y se comería el final).
     pub finish_to_pen: bool,
+    /// Afinado del final del trazo (como el «Taper» de Procreate): 0 = sin
+    /// afinar, 1 = punta larga (~90 px de pantalla).
+    pub end_taper: f32,
     /// Distancia entre muestras de la curva, en píxeles de pantalla.
     pub curve_spacing: f32,
     /// Sin sincronía vertical: menos latencia (se aplica al reiniciar).
@@ -97,6 +100,7 @@ impl Default for InkSettings {
             prediction: true,
             prediction_ms: 12.0,
             finish_to_pen: true,
+            end_taper: 0.25,
             curve_spacing: 1.5,
             low_latency: false,
             show_perf: false,
@@ -117,6 +121,22 @@ impl Default for InkSettings {
 }
 
 impl InkSettings {
+    /// Preajuste «como iPad»: en vez de suavizar mucho (que retrasa el trazo),
+    /// poco suavizado + predicción provisional; al levantar, el trazo acaba en
+    /// el último punto real, con un final afinado. Solo toca el trazo.
+    pub fn apply_ipad_preset(&mut self) {
+        self.smoothing = 0.2;
+        self.responsiveness = 0.7;
+        self.stabilizer = 0.0;
+        self.prediction = true;
+        self.prediction_ms = 14.0;
+        self.finish_to_pen = true;
+        self.end_taper = 0.45;
+        self.pressure_gamma = 1.0;
+        self.min_width = 0.3;
+        self.max_width = 1.4;
+    }
+
     /// Frecuencia de corte mínima del filtro 1€ (Hz). Más baja = más suave.
     pub fn min_cutoff(&self) -> f32 {
         lerp(8.0, 0.4, self.smoothing.clamp(0.0, 1.0))
@@ -326,7 +346,40 @@ impl InkBuilder {
         if self.s.finish_to_pen {
             self.catch_up();
         }
+        self.taper_end();
         (!self.stroke.points.is_empty()).then_some(self.stroke)
+    }
+
+    /// Estrecha el final del trazo a lo largo de una distancia fija (medida en
+    /// pantalla, así se ve igual con cualquier zoom), con una curva suave.
+    fn taper_end(&mut self) {
+        let amount = self.s.end_taper.clamp(0.0, 1.0);
+        if amount <= 0.0 || self.stroke.highlighter || self.stroke.points.len() < 3 {
+            return;
+        }
+        let len_world = 90.0 * amount / self.zoom;
+        // No más de la mitad del trazo: los trazos cortos no se quedan en nada.
+        let total: f32 = self.stroke.points.windows(2).map(|w| ((w[1].x - w[0].x).powi(2) + (w[1].y - w[0].y).powi(2)).sqrt()).sum();
+        let len_world = len_world.min(total * 0.5);
+        if len_world <= 0.0 {
+            return;
+        }
+        const TIP: f32 = 0.15; // grosor que queda en la punta
+        let mut d = 0.0;
+        let n = self.stroke.points.len();
+        for i in (0..n).rev() {
+            if i + 1 < n {
+                let (a, b) = (self.stroke.points[i], self.stroke.points[i + 1]);
+                d += ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+            }
+            if d >= len_world {
+                break;
+            }
+            let t = d / len_world;
+            let smooth = t * t * (3.0 - 2.0 * t);
+            self.stroke.points[i].w *= TIP + (1.0 - TIP) * smooth;
+        }
+        self.stroke.cache = Default::default();
     }
 
     /// Lleva el final del trazo desde la última posición suavizada hasta la
@@ -348,8 +401,7 @@ impl InkBuilder {
         for k in 1..=steps {
             let a = k as f32 / steps as f32;
             let w = self.to_world(lp + d * a);
-            let width = last.w * (1.0 - 0.25 * a);
-            self.stroke.points.push(StrokePoint { x: w.x, y: w.y, w: width });
+            self.stroke.points.push(StrokePoint { x: w.x, y: w.y, w: last.w });
         }
         self.stroke.cache = Default::default();
     }
@@ -573,6 +625,24 @@ mod tests {
         };
         assert!(run(false) < 280.0, "sin completar, el final se queda corto");
         assert!((run(true) - 300.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn end_taper_thins_only_the_end() {
+        let run = |end_taper: f32| {
+            let s = InkSettings { end_taper, ..Default::default() };
+            let mut b = InkBuilder::new(&s, Color32::BLACK, false, 4.0, Vec2::ZERO, 1.0);
+            for k in 0..=60 {
+                b.pen_sample(k as f32 * 5.0, 50.0, Some(0.6), k as f64 * 0.008);
+            }
+            b.finish().unwrap().points
+        };
+        let flat = run(0.0);
+        let tapered = run(1.0);
+        let (f_end, t_end) = (flat.last().unwrap().w, tapered.last().unwrap().w);
+        assert!(t_end < f_end * 0.2, "la punta se afina: {t_end} vs {f_end}");
+        // El principio no cambia.
+        assert!((flat[2].w - tapered[2].w).abs() < 1e-4);
     }
 
     #[test]
