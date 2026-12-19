@@ -32,11 +32,55 @@ pub const STATUS_SEARCHING: u8 = 0;
 pub const STATUS_CONNECTED: u8 = 1;
 pub const STATUS_RECEIVING: u8 = 2;
 
-/// Un dedo: posición normalizada 0..1.
-#[derive(Clone, Copy, Debug)]
+/// Un dedo: posición normalizada 0..1 y tamaño del contacto (unidades de la tableta).
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Contact {
     pub x: f32,
     pub y: f32,
+    pub w: u8,
+    pub h: u8,
+}
+
+/// Lado en el que se apoya la mano al dibujar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum PalmSide {
+    #[default]
+    Right,
+    Left,
+    Off,
+}
+
+/// Cómo distinguir la palma de un dedo (medido en capturas reales: un dedo
+/// mide 4×4 o 5×5; la palma 7×9, 5×8, 9×7…; el canto de la mano y la muñeca
+/// aparecen pegados al borde inferior y al del lado de la mano).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PalmFilter {
+    pub side: PalmSide,
+    /// Ancho de la franja de borde (fracción de la tableta).
+    pub margin: f32,
+    /// ancho + alto a partir del cual el contacto es una palma.
+    pub size: u8,
+}
+
+impl Default for PalmFilter {
+    fn default() -> Self {
+        Self { side: PalmSide::Right, margin: 0.08, size: 11 }
+    }
+}
+
+impl PalmFilter {
+    fn is_big(&self, c: &Contact) -> bool {
+        c.w as u16 + c.h as u16 >= self.size as u16 || c.w >= 7 || c.h >= 8
+    }
+    /// ¿Empieza en la zona donde se apoya la mano?
+    fn in_rest_zone(&self, c: &Contact) -> bool {
+        let m = self.margin;
+        match self.side {
+            PalmSide::Off => false,
+            PalmSide::Right => c.y > 1.0 - m || c.x > 1.0 - m,
+            PalmSide::Left => c.y > 1.0 - m || c.x < m,
+        }
+    }
 }
 
 pub struct TouchFrame {
@@ -49,16 +93,25 @@ pub struct TouchFrame {
 const TAP_MAX_SECS: f32 = 0.35;
 /// Cuánto puede moverse un dedo (fracción de la tableta) en un toque.
 const TAP_MAX_MOVE: f32 = 0.03;
+/// Un dedo cuenta como activo si ha recorrido al menos esta fracción de lo que
+/// recorre el que más se mueve (la yema que descansa apenas se mueve).
+const ACTIVE_RATIO: f32 = 0.4;
 
-/// Lo que va pasando desde que se apoya el primer dedo hasta que se levanta el último.
-struct Session {
-    start: Instant,
-    max_fingers: usize,
-    starts: BTreeMap<u8, Contact>,
+/// Historia de un contacto desde que se apoya.
+struct Track {
+    t0: Instant,
+    start: Contact,
+    /// Recorrido total (fracción de la tableta).
+    path: f32,
     moved: bool,
-    invalid: bool,
+}
+
+/// Lo que va pasando mientras hay algún dedo apoyado.
+#[derive(Default)]
+struct Session {
+    /// None = aún no se sabe; Some(true) = gesto de 3-4 dedos; Some(false) = mover/zoom.
+    multi: Option<bool>,
     swipe_acc: egui::Vec2,
-    swiped: bool,
     spread0: Option<f32>,
     pinched: bool,
 }
@@ -82,7 +135,17 @@ pub struct TouchPad {
     rx: Receiver<TouchFrame>,
     status: Arc<AtomicU8>,
     prev: BTreeMap<u8, Contact>,
-    session: Option<Session>,
+    session: Session,
+    tracks: BTreeMap<u8, Track>,
+    tap_count: usize,
+    tap_broken: bool,
+    /// Hay alguna acción configurada para deslizar/pellizcar/arrastrar con 3-4 dedos.
+    pub multi_enabled: bool,
+    /// Contactos marcados como palma (hasta que se levantan).
+    palms: std::collections::BTreeSet<u8>,
+    pub palm: PalmFilter,
+    /// Palmas apoyadas ahora mismo (para mostrarlo).
+    pub palm_count: usize,
     /// Paso de deslizar (fracción de la tableta).
     pub swipe_step: f32,
     pub last_raw: Vec<u8>,
@@ -97,7 +160,7 @@ impl TouchPad {
         let status = Arc::new(AtomicU8::new(STATUS_SEARCHING));
         let st = status.clone();
         thread::spawn(move || reader_loop(tx, st, ctx));
-        Self { rx, status, prev: BTreeMap::new(), session: None, swipe_step: 0.12, last_raw: Vec::new(), fingers: 0, sensitivity: 2400.0 }
+        Self { rx, status, prev: BTreeMap::new(), session: Session::default(), tracks: BTreeMap::new(), tap_count: 0, tap_broken: false, multi_enabled: false, palms: Default::default(), palm: PalmFilter::default(), palm_count: 0, swipe_step: 0.12, last_raw: Vec::new(), fingers: 0, sensitivity: 2400.0 }
     }
 
     pub fn status(&self) -> u8 {
@@ -105,98 +168,137 @@ impl TouchPad {
     }
 
     /// Procesa los paquetes pendientes y devuelve el gesto acumulado.
-    /// 1 dedo: mover. 2 dedos: mover y pellizcar para el zoom.
-    /// 3 o más: no mueven el lienzo; generan toques, deslizamientos y pellizcos.
-    /// Con `ignore` (lápiz cerca) se descartan los dedos: rechazo de palma.
+    ///
+    /// Con la mano apoyada pueden quedar dedos "de más" (la yema de un dedo de
+    /// la mano que descansa). Por eso el movimiento lo mandan los dedos que más
+    /// se desplazan: 1 activo = mover, 2 activos = mover y zoom; los quietos se
+    /// ignoran. Un toque cuenta solo los dedos que se apoyan y levantan rápido.
+    /// Con `ignore` (lápiz cerca) se descarta todo: rechazo de palma.
     pub fn poll(&mut self, ignore: bool) -> Gesture {
         let mut g = Gesture { zoom: 1.0, ..Default::default() };
         while let Ok(frame) = self.rx.try_recv() {
             if !frame.raw.is_empty() {
                 self.last_raw = frame.raw;
             }
-            let now = frame.contacts;
+            let now = self.reject_palms(frame.contacts);
             self.fingers = now.len();
-            self.track(&now, frame.t, ignore, &mut g);
-            if ignore || self.session.as_ref().is_some_and(|s| s.max_fingers >= 3) {
-                self.prev = now;
-                continue;
-            }
-            let common: Vec<u8> = now.keys().filter(|k| self.prev.contains_key(k)).copied().take(2).collect();
-            if now.len() == 1 && common.len() == 1 {
-                let (a0, a1) = (self.prev[&common[0]], now[&common[0]]);
-                g.pan += egui::vec2(a1.x - a0.x, (a1.y - a0.y) / TOUCH_ASPECT) * self.sensitivity;
-            } else if now.len() >= 2 && common.len() == 2 {
-                let (a0, b0) = (self.prev[&common[0]], self.prev[&common[1]]);
-                let (a1, b1) = (now[&common[0]], now[&common[1]]);
-                let c0 = ((a0.x + b0.x) / 2.0, (a0.y + b0.y) / 2.0);
-                let c1 = ((a1.x + b1.x) / 2.0, (a1.y + b1.y) / 2.0);
-                g.pan += egui::vec2(c1.0 - c0.0, (c1.1 - c0.1) / TOUCH_ASPECT) * self.sensitivity;
-                let (d0, d1) = (dist(a0, b0), dist(a1, b1));
-                if d0 > 0.02 && d1 > 0.02 {
-                    let ratio = d1 / d0;
-                    // Ignorar microvariaciones para que desplazar no haga zoom.
-                    if (ratio - 1.0).abs() > 0.004 {
-                        g.zoom *= ratio;
-                        g.zoom_center = Some(c1);
-                    }
-                }
-            }
+            self.step(&now, frame.t, ignore, &mut g);
             self.prev = now;
         }
         g
     }
 
-    /// Reconocedor de gestos de varios dedos (toques, deslizar, pellizcar).
-    fn track(&mut self, now: &BTreeMap<u8, Contact>, t: Instant, ignore: bool, g: &mut Gesture) {
-        if now.is_empty() {
-            if let Some(s) = self.session.take() {
-                let quick = t.duration_since(s.start).as_secs_f32() < TAP_MAX_SECS;
-                if !s.invalid && !s.moved && !s.swiped && !s.pinched && quick && s.max_fingers >= 2 {
-                    g.events.push(TouchEvent::Tap(s.max_fingers));
+    fn step(&mut self, now: &BTreeMap<u8, Contact>, t: Instant, ignore: bool, g: &mut Gesture) {
+        let age = |tr: &Track| t.duration_since(tr.t0).as_secs_f32();
+        // Dedos levantados: ¿formaban parte de un toque?
+        let lifted: Vec<u8> = self.tracks.keys().filter(|k| !now.contains_key(k)).copied().collect();
+        for k in lifted {
+            let tr = self.tracks.remove(&k).unwrap();
+            if age(&tr) < TAP_MAX_SECS {
+                if tr.moved {
+                    self.tap_broken = true;
+                } else {
+                    self.tap_count += 1;
                 }
             }
-            return;
         }
-        let s = self.session.get_or_insert_with(|| Session {
-            start: t,
-            max_fingers: 0,
-            starts: BTreeMap::new(),
-            moved: false,
-            invalid: false,
-            swipe_acc: egui::Vec2::ZERO,
-            swiped: false,
-            spread0: None,
-            pinched: false,
-        });
-        if ignore {
-            s.invalid = true;
-        }
-        s.max_fingers = s.max_fingers.max(now.len());
+        // Dedos nuevos y recorrido de los que siguen.
         for (k, c) in now {
-            let c0 = *s.starts.entry(*k).or_insert(*c);
-            if dist(c0, *c) > TAP_MAX_MOVE {
-                s.moved = true;
+            match self.tracks.get_mut(k) {
+                None => {
+                    self.tracks.insert(*k, Track { t0: t, start: *c, path: 0.0, moved: false });
+                }
+                Some(tr) => {
+                    if let Some(p) = self.prev.get(k) {
+                        tr.path += dist(*p, *c);
+                    }
+                    if dist(tr.start, *c) > TAP_MAX_MOVE {
+                        tr.moved = true;
+                    }
+                }
             }
         }
-        if s.invalid || now.len() < 3 || s.max_fingers < 3 {
+        if ignore {
+            self.tap_count = 0;
+            self.tap_broken = true;
+        }
+        // Toque: cuando ya no queda ningún dedo "joven" sin mover.
+        let pending = self.tracks.values().any(|tr| age(tr) < TAP_MAX_SECS && !tr.moved);
+        if !pending {
+            if self.tap_count >= 2 && !self.tap_broken {
+                g.events.push(TouchEvent::Tap(self.tap_count));
+            }
+            self.tap_count = 0;
+            self.tap_broken = false;
+        }
+        if now.is_empty() {
+            self.session = Session::default();
             return;
         }
-        // Centro y separación de los dedos que siguen desde el paquete anterior.
-        let common: Vec<(Contact, Contact)> = now.iter().filter_map(|(k, c)| self.prev.get(k).map(|p| (*p, *c))).collect();
-        if common.len() < 3 {
+        if ignore {
             return;
         }
-        let n = common.len() as f32;
-        let c0 = common.iter().fold(egui::Vec2::ZERO, |a, (p, _)| a + egui::vec2(p.x, p.y / TOUCH_ASPECT)) / n;
-        let c1 = common.iter().fold(egui::Vec2::ZERO, |a, (_, c)| a + egui::vec2(c.x, c.y / TOUCH_ASPECT)) / n;
+
+        // Dedos que siguen desde el paquete anterior, del que más se mueve al que menos.
+        let mut common: Vec<(u8, f32)> = now.keys().filter(|k| self.prev.contains_key(k)).map(|k| (*k, self.tracks[k].path)).collect();
+        if common.is_empty() {
+            return;
+        }
+        common.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let maxp = common[0].1;
+        let active: Vec<u8> = common
+            .iter()
+            .filter(|(_, p)| maxp < 0.02 || *p >= ACTIVE_RATIO * maxp)
+            .map(|(k, _)| *k)
+            .collect();
+        if self.session.multi.is_none() && maxp > 0.04 {
+            self.session.multi = Some(self.multi_enabled && active.len() >= 3);
+        }
+
+        if self.session.multi == Some(true) {
+            self.multi_gesture(now, &active, g);
+            return;
+        }
+        if self.session.multi.is_none() && self.multi_enabled && active.len() >= 3 {
+            return; // aún no se sabe si es un gesto de 3 dedos: no mover todavía
+        }
+        let delta = |k: u8| {
+            let (a, b) = (self.prev[&k], now[&k]);
+            egui::vec2(b.x - a.x, (b.y - a.y) / TOUCH_ASPECT)
+        };
+        if active.len() == 1 || common.len() == 1 {
+            g.pan += delta(common[0].0) * self.sensitivity;
+        } else {
+            let (ka, kb) = (active[0], active[1]);
+            let (a0, b0) = (self.prev[&ka], self.prev[&kb]);
+            let (a1, b1) = (now[&ka], now[&kb]);
+            g.pan += (delta(ka) + delta(kb)) / 2.0 * self.sensitivity;
+            let (d0, d1) = (dist(a0, b0), dist(a1, b1));
+            if d0 > 0.02 && d1 > 0.02 {
+                let ratio = d1 / d0;
+                // Ignorar microvariaciones para que desplazar no haga zoom.
+                if (ratio - 1.0).abs() > 0.004 {
+                    g.zoom *= ratio;
+                    g.zoom_center = Some(((a1.x + b1.x) / 2.0, (a1.y + b1.y) / 2.0));
+                }
+            }
+        }
+    }
+
+    /// Deslizar / pellizcar / arrastrar con 3 o más dedos activos.
+    fn multi_gesture(&mut self, now: &BTreeMap<u8, Contact>, active: &[u8], g: &mut Gesture) {
+        let n = active.len() as f32;
+        let p = |c: &Contact| egui::vec2(c.x, c.y / TOUCH_ASPECT);
+        let c0 = active.iter().fold(egui::Vec2::ZERO, |a, k| a + p(&self.prev[k])) / n;
+        let c1 = active.iter().fold(egui::Vec2::ZERO, |a, k| a + p(&now[k])) / n;
         let d = c1 - c0;
-        if now.len() == 3 {
+        if active.len() == 3 {
             g.drag3 += d * self.sensitivity;
         }
-        let fingers = now.len().min(4);
-        // Pellizco (4+ dedos): separación media respecto al centro.
-        if fingers >= 4 && !s.swiped {
-            let spread = common.iter().map(|(_, c)| (egui::vec2(c.x, c.y / TOUCH_ASPECT) - c1).length()).sum::<f32>() / n;
+        let fingers = active.len().min(4);
+        let s = &mut self.session;
+        if fingers >= 4 {
+            let spread = active.iter().map(|k| (p(&now[k]) - c1).length()).sum::<f32>() / n;
             let s0 = *s.spread0.get_or_insert(spread);
             if !s.pinched && s0 > 0.01 {
                 let r = spread / s0;
@@ -209,11 +311,10 @@ impl TouchPad {
         if s.pinched {
             return;
         }
-        // Deslizar: un evento por cada tramo recorrido.
+        // Un evento por cada tramo recorrido.
         s.swipe_acc += d;
-        let step = self.swipe_step.max(0.03);
         let a = s.swipe_acc;
-        if a.length() >= step {
+        if a.length() >= self.swipe_step.max(0.03) {
             let dir = if a.x.abs() >= a.y.abs() {
                 if a.x < 0.0 { Dir::Left } else { Dir::Right }
             } else if a.y < 0.0 {
@@ -222,10 +323,29 @@ impl TouchPad {
                 Dir::Down
             };
             g.events.push(TouchEvent::Swipe(fingers, dir));
-            s.swiped = true;
             s.swipe_acc = egui::Vec2::ZERO;
         }
     }
+
+    /// Quita las palmas. Un contacto es palma si al apoyarse cae en la franja
+    /// del borde donde descansa la mano, o si en algún momento es grande.
+    /// La decisión se mantiene hasta que ese contacto se levanta.
+    fn reject_palms(&mut self, all: BTreeMap<u8, Contact>) -> BTreeMap<u8, Contact> {
+        self.palms.retain(|k| all.contains_key(k));
+        let mut fingers = BTreeMap::new();
+        for (k, c) in all {
+            let new = !self.prev.contains_key(&k) && !self.palms.contains(&k);
+            if (new && self.palm.in_rest_zone(&c)) || self.palm.is_big(&c) {
+                self.palms.insert(k);
+            }
+            if !self.palms.contains(&k) {
+                fingers.insert(k, c);
+            }
+        }
+        self.palm_count = self.palms.len();
+        fingers
+    }
+
 }
 
 /// Distancia física (corrigiendo que Y es más corto que X).
@@ -302,7 +422,8 @@ fn parse(data: &[u8], contacts: &mut BTreeMap<u8, Contact>) {
         if data[o + 1] & 0x80 != 0 {
             let x = ((data[o + 2] as u16) << 4) | (data[o + 4] >> 4) as u16;
             let y = ((data[o + 3] as u16) << 4) | (data[o + 4] & 0x0f) as u16;
-            contacts.insert(slot, Contact { x: x as f32 / TOUCH_MAX, y: y as f32 / TOUCH_MAX });
+            let (w, h) = (data.get(o + 5).copied().unwrap_or(0), data.get(o + 6).copied().unwrap_or(0));
+            contacts.insert(slot, Contact { x: x as f32 / TOUCH_MAX, y: y as f32 / TOUCH_MAX, w, h });
         } else {
             contacts.remove(&slot);
         }
@@ -342,7 +463,14 @@ mod tests {
             rx,
             status: Arc::new(AtomicU8::new(STATUS_CONNECTED)),
             prev: BTreeMap::new(),
-            session: None,
+            session: Session::default(),
+            tracks: BTreeMap::new(),
+            tap_count: 0,
+            tap_broken: false,
+            multi_enabled: true,
+            palms: Default::default(),
+            palm: PalmFilter { side: PalmSide::Off, ..Default::default() },
+            palm_count: 0,
             swipe_step: 0.12,
             last_raw: Vec::new(),
             fingers: 0,
@@ -352,7 +480,7 @@ mod tests {
     }
 
     fn frame(pts: &[(f32, f32)], t: Instant) -> TouchFrame {
-        let contacts = pts.iter().enumerate().map(|(i, &(x, y))| (i as u8, Contact { x, y })).collect();
+        let contacts = pts.iter().enumerate().map(|(i, &(x, y))| (i as u8, Contact { x, y, w: 4, h: 4 })).collect();
         TouchFrame { contacts, raw: Vec::new(), t }
     }
 
@@ -406,6 +534,75 @@ mod tests {
     }
 
     #[test]
+    fn resting_fingertip_does_not_break_zoom_or_taps() {
+        // Caso real: yema de la mano apoyada (4×4) en x≈3400, y≈1000 mientras
+        // otros dos dedos hacen zoom. Se mueve un poco, pero mucho menos.
+        let (mut p, tx) = pad();
+        p.multi_enabled = true;
+        let t = Instant::now();
+        let mut ms = 0u64;
+        let mut send = |pts: &[(u8, f32, f32)], ms: u64| {
+            let contacts = pts.iter().map(|&(k, x, y)| (k, Contact { x, y, w: 4, h: 4 })).collect();
+            tx.send(TouchFrame { contacts, raw: Vec::new(), t: t + Duration::from_millis(ms) }).unwrap();
+        };
+        for i in 0..=15 {
+            let r = 0.08 + i as f32 * 0.012;
+            let rest = 0.83 + i as f32 * 0.002;
+            send(&[(0, 0.35 - r, 0.5), (1, 0.35 + r, 0.45), (2, rest, 0.25)], ms);
+            ms += 8;
+        }
+        let g = p.poll(false);
+        assert!(g.events.is_empty(), "{:?}", g.events);
+        assert!(g.zoom > 1.8, "zoom = {}", g.zoom);
+        // Levantar los dos dedos del zoom: la yema sigue; no es un toque.
+        send(&[(2, 0.86, 0.25)], ms);
+        ms += 300;
+        // Toque rápido con 2 dedos mientras la yema sigue apoyada → Tap(2), no Tap(3).
+        send(&[(2, 0.86, 0.25), (3, 0.3, 0.5), (4, 0.45, 0.5)], ms);
+        send(&[(2, 0.86, 0.25)], ms + 120);
+        send(&[(2, 0.86, 0.25)], ms + 500);
+        assert_eq!(p.poll(false).events, vec![TouchEvent::Tap(2)]);
+    }
+
+    #[test]
+    fn one_finger_pan_with_resting_fingertip() {
+        let (mut p, tx) = pad();
+        let t = Instant::now();
+        for i in 0..=10u64 {
+            let mut c = BTreeMap::new();
+            c.insert(0, Contact { x: 0.3 + i as f32 * 0.02, y: 0.5, w: 4, h: 4 });
+            c.insert(1, Contact { x: 0.85, y: 0.25, w: 4, h: 4 });
+            tx.send(TouchFrame { contacts: c, raw: Vec::new(), t: t + Duration::from_millis(i * 8) }).unwrap();
+        }
+        let g = p.poll(false);
+        assert!((g.pan.x - 0.2 * 2400.0).abs() < 1.0, "pan = {:?}", g.pan);
+        assert_eq!(g.zoom, 1.0);
+    }
+
+    #[test]
+    fn palm_is_ignored_and_zoom_still_works() {
+        let (mut p, tx) = pad();
+        p.palm = PalmFilter::default(); // mano derecha
+        let t = Instant::now();
+        // Paquetes reales: palma grande (7×9) + canto de la mano en la esquina (2×3).
+        let palm = Contact { x: 3635.0 / 4096.0, y: 1300.0 / 4096.0, w: 7, h: 9 };
+        let edge = Contact { x: 4090.0 / 4096.0, y: 4050.0 / 4096.0, w: 2, h: 3 };
+        for i in 0..=10u64 {
+            let r = 0.1 + i as f32 * 0.01; // dos dedos separándose: zoom
+            let mut c = BTreeMap::new();
+            c.insert(0, Contact { x: 0.4 - r, y: 0.5, w: 4, h: 4 });
+            c.insert(1, Contact { x: 0.4 + r, y: 0.5, w: 5, h: 5 });
+            c.insert(2, palm);
+            c.insert(3, edge);
+            tx.send(TouchFrame { contacts: c, raw: Vec::new(), t: t + Duration::from_millis(i * 8) }).unwrap();
+        }
+        let g = p.poll(false);
+        assert_eq!(p.fingers, 2);
+        assert_eq!(p.palm_count, 2);
+        assert!(g.zoom > 1.5, "zoom = {}", g.zoom);
+    }
+
+    #[test]
     fn two_fingers_then_lift_one() {
         let mut c = BTreeMap::new();
         let mut pkt = [0u8; 64];
@@ -420,5 +617,71 @@ mod tests {
         pkt[2..7].copy_from_slice(&[2, 0x00, 0, 0, 0]);
         parse(&pkt, &mut c);
         assert_eq!(c.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod replay {
+    use super::*;
+
+    /// Reproduce una captura real: `CAPTURA=ruta cargo test -p pizarra replay -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn replay_capture() {
+        let Ok(path) = std::env::var("CAPTURA") else { return };
+        let (tx, rx) = mpsc::channel();
+        let mut p = TouchPad {
+            rx,
+            status: Arc::new(AtomicU8::new(STATUS_CONNECTED)),
+            prev: BTreeMap::new(),
+            session: Session::default(),
+            tracks: BTreeMap::new(),
+            tap_count: 0,
+            tap_broken: false,
+            multi_enabled: false,
+            palms: Default::default(),
+            palm: PalmFilter::default(),
+            palm_count: 0,
+            swipe_step: 0.12,
+            last_raw: Vec::new(),
+            fingers: 0,
+            sensitivity: 2400.0,
+        };
+        let t0 = Instant::now();
+        let mut contacts = BTreeMap::new();
+        let (mut zin, mut zout, mut pan, mut events) = (1.0f32, 1.0f32, 0.0f32, Vec::new());
+        let (mut z_samples, mut max_f) = (0, Counter::default());
+        let mut sess = 1.0f32;
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.get(1) != Some(&"if1") {
+                continue;
+            }
+            let ms: u64 = f[0].parse().unwrap();
+            let data: Vec<u8> = f[2..].iter().map(|b| u8::from_str_radix(b, 16).unwrap()).collect();
+            parse(&data, &mut contacts);
+            tx.send(TouchFrame { contacts: contacts.clone(), raw: Vec::new(), t: t0 + Duration::from_millis(ms) }).unwrap();
+            let g = p.poll(false);
+            max_f.add(p.fingers);
+            if g.zoom != 1.0 {
+                z_samples += 1;
+                if g.zoom > 1.0 { zout *= g.zoom } else { zin *= g.zoom }
+            }
+            pan += g.pan.length();
+            if g.zoom != 1.0 { sess *= g.zoom; }
+            if p.fingers == 0 && sess != 1.0 { println!("  gesto @{:>6} ms → zoom ×{sess:.2}", ms % 100_000); sess = 1.0; }
+            events.extend(g.events.iter().map(|e| (ms, *e)));
+        }
+        println!("dedos (tras quitar palmas): {:?}", max_f.0);
+        println!("zoom: {z_samples} paquetes, acumulado acercar ×{zout:.1}, alejar ×{:.1}; desplazamiento total {pan:.0} px", 1.0 / zin);
+        println!("eventos: {events:?}");
+    }
+
+    #[derive(Default)]
+    struct Counter(BTreeMap<usize, usize>);
+    impl Counter {
+        fn add(&mut self, k: usize) {
+            *self.0.entry(k).or_default() += 1;
+        }
     }
 }

@@ -142,6 +142,26 @@ impl GestureMap {
         }
     }
 
+    /// ¿Hay algo configurado que necesite reconocer movimiento de 3-4 dedos?
+    pub fn needs_multi(&self) -> bool {
+        let n = Action::Nothing;
+        self.drag3_moves_selection
+            || [
+                self.swipe3_left,
+                self.swipe3_right,
+                self.swipe3_up,
+                self.swipe3_down,
+                self.swipe4_left,
+                self.swipe4_right,
+                self.swipe4_up,
+                self.swipe4_down,
+                self.pinch4_in,
+                self.pinch4_out,
+            ]
+            .iter()
+            .any(|a| *a != n)
+    }
+
     /// Todas las filas configurables: (nombre, acción).
     pub fn rows(&mut self) -> [(&'static str, &mut Action); 13] {
         [

@@ -53,4 +53,9 @@ mensajes desde el byte 2:
 - 1 dedo: mover el lienzo.
 - 2 dedos: mover y pellizcar para el zoom.
 - Toques, deslizamientos y pellizcos de 2 a 4 dedos, cada uno con una acción configurable en ☰ → Ajustes del trazo → Gestos del táctil. Por defecto: toque de 2 dedos = deshacer, toque de 3 dedos = rehacer. Con 3 o más dedos el lienzo no se mueve.
-- Rechazo de palma: con el lápiz cerca o dibujando, y hasta 0,4 s después, el táctil se ignora.
+- Mano apoyada (medido en captura real con zooms y la mano derecha apoyada):
+  - Un dedo mide 4×4 o 5×5 (bytes de ancho/alto); la palma, 7×9, 7×10, 5×8, 9×7…
+  - El canto de la mano y la muñeca entran pegados al borde inferior/derecho (x o y ≈ 4095) y pequeños (2×2, 3×3).
+  - Además puede apoyarse la yema de un dedo de la mano que descansa (4×4, como un dedo normal), que llega a la vez que los del zoom pero apenas se mueve.
+  - Filtro: palma = grande, o empieza en la franja del borde del lado de la mano (configurable). Para mover/zoom mandan los dedos que más recorren (≥ 40 % del que más se mueve). Un toque cuenta solo los dedos que se apoyan y se levantan en menos de 0,35 s sin moverse.
+- Rechazo de palma con el lápiz: con el lápiz cerca o dibujando, y hasta 0,4 s después, el táctil se ignora.

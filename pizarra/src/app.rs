@@ -525,7 +525,10 @@ impl Pizarra {
             _ => "Lápiz sin conectar".to_owned(),
         };
         let touch_txt = match self.touch.status() {
-            touch::STATUS_RECEIVING if self.touch.fingers > 0 => format!("táctil · {} dedo(s)", self.touch.fingers),
+            touch::STATUS_RECEIVING if self.touch.fingers + self.touch.palm_count > 0 => {
+                let palm = if self.touch.palm_count > 0 { format!(" + palma ignorada") } else { String::new() };
+                format!("táctil · {} dedo(s){palm}", self.touch.fingers)
+            }
             touch::STATUS_RECEIVING | touch::STATUS_CONNECTED => "táctil listo".to_owned(),
             _ => "táctil sin conectar".to_owned(),
         };
@@ -616,6 +619,16 @@ impl Pizarra {
                         .on_hover_text("Presión mínima para que cuente; súbelo si al rozar ya pinta.");
                     ui.add(egui::Slider::new(&mut self.ink.touch_sensitivity, 500.0..=8000.0).logarithmic(true).text("velocidad del táctil"));
                     ui.checkbox(&mut self.ink.palm_rejection, "Ignorar el táctil con el lápiz cerca");
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Apoyo la mano a la").color(g.fg()));
+                        ui.selectable_value(&mut self.ink.palm_side, touch::PalmSide::Right, "derecha");
+                        ui.selectable_value(&mut self.ink.palm_side, touch::PalmSide::Left, "izquierda");
+                        ui.selectable_value(&mut self.ink.palm_side, touch::PalmSide::Off, "no filtrar bordes");
+                    });
+                    ui.add(egui::Slider::new(&mut self.ink.palm_margin, 0.0..=0.2).text("franja del borde"))
+                        .on_hover_text("Lo que empieza en esta franja (abajo y en el lado de la mano) se trata como la mano.");
+                    ui.add(egui::Slider::new(&mut self.ink.palm_size, 8..=16).text("tamaño de palma"))
+                        .on_hover_text("Un dedo mide unos 8-10; la palma 12 o más. Bájalo si la palma aún cuenta como dedo.");
 
                     section(ui, "Latencia y calidad");
                     ui.checkbox(&mut self.ink.prediction, "Predicción (dibuja por delante del lápiz)");
@@ -968,6 +981,8 @@ impl Pizarra {
         }
         let pen_near = self.ink.palm_rejection && now - self.pen_last_near < 0.4;
         self.touch.swipe_step = self.ink.gestures.swipe_step;
+        self.touch.multi_enabled = self.ink.gestures.needs_multi();
+        self.touch.palm = touch::PalmFilter { side: self.ink.palm_side, margin: self.ink.palm_margin, size: self.ink.palm_size };
         let g = self.touch.poll(pen_near);
         if self.ink.gestures.drag3_moves_selection && g.drag3 != Vec2::ZERO {
             if let Some(i) = self.selected {

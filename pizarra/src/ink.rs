@@ -64,6 +64,12 @@ pub struct InkSettings {
     pub touch_sensitivity: f32,
     /// Ignorar el táctil mientras el lápiz está cerca (la palma).
     pub palm_rejection: bool,
+    /// Lado donde apoyas la mano (para ignorar la palma en el táctil).
+    pub palm_side: crate::touch::PalmSide,
+    /// Ancho de la franja del borde donde se ignora la mano.
+    pub palm_margin: f32,
+    /// Tamaño (ancho + alto) a partir del cual un contacto es palma.
+    pub palm_size: u8,
     /// Qué hace cada gesto de varios dedos.
     pub gestures: crate::gestures::GestureMap,
 }
@@ -89,6 +95,9 @@ impl Default for InkSettings {
             pressure_threshold: 0.02,
             touch_sensitivity: 2400.0,
             palm_rejection: true,
+            palm_side: crate::touch::PalmSide::Right,
+            palm_margin: 0.08,
+            palm_size: 11,
             gestures: Default::default(),
         }
     }
