@@ -143,8 +143,8 @@ pub struct InkSettings {
 impl Default for InkSettings {
     fn default() -> Self {
         Self {
-            smoothing: 0.5,
-            responsiveness: 0.4,
+            smoothing: 0.1,
+            responsiveness: 0.5,
             stabilizer: 0.0,
             pressure_gamma: 1.0,
             simulate_pressure: true,
@@ -185,7 +185,7 @@ impl InkSettings {
     /// poco suavizado + predicción provisional; al levantar, el trazo acaba en
     /// el último punto real, con un final afinado. Solo toca el trazo.
     pub fn apply_ipad_preset(&mut self) {
-        self.smoothing = 0.2;
+        self.smoothing = 0.1;
         self.responsiveness = 0.7;
         self.stabilizer = 0.0;
         self.prediction = true;
@@ -199,12 +199,20 @@ impl InkSettings {
     }
 
     /// Frecuencia de corte mínima del filtro 1€ (Hz). Más baja = más suave.
+    /// Escala exponencial: 0,1 → ~18 Hz (casi nada), 0,5 → 5 Hz, 1 → 1 Hz.
+    /// Con 0 el filtro se apaga del todo (ver `filter_off`).
     pub fn min_cutoff(&self) -> f32 {
-        lerp(8.0, 0.4, self.smoothing.clamp(0.0, 1.0))
+        25.0 * (1.0f32 / 25.0).powf(self.smoothing.clamp(0.0, 1.0))
     }
-    /// Beta del filtro 1€ (unidades: píxeles). Más alta = menos retraso rápido.
+    /// Beta del filtro 1€: cuánto se abre el filtro por cada px/s de velocidad.
+    /// A 200 px/s con «respuesta rápida» al máximo suma ~20 Hz.
     pub fn beta(&self) -> f32 {
-        0.0005 + 0.02 * self.responsiveness.clamp(0.0, 1.0)
+        0.002 + 0.1 * self.responsiveness.clamp(0.0, 1.0)
+    }
+    /// Suavizado a 0: la línea va exactamente por donde pasa la punta. La
+    /// Wacom ya da datos muy limpios (cada unidad ≈ 0,1 px de pantalla).
+    pub fn filter_off(&self) -> bool {
+        self.smoothing <= 0.001
     }
 
     pub fn path() -> Option<PathBuf> {
@@ -254,7 +262,7 @@ pub struct OneEuro {
 
 impl OneEuro {
     pub fn new(min_cutoff: f32, beta: f32) -> Self {
-        Self { min_cutoff, beta, d_cutoff: 1.0, prev: None }
+        Self { min_cutoff, beta, d_cutoff: 1.5, prev: None }
     }
 
     fn alpha(cutoff: f32, dt: f32) -> f32 {
@@ -370,8 +378,8 @@ impl InkBuilder {
         if self.frozen {
             return; // ya es una figura: lo que se mueva el lápiz no la cambia
         }
-        // 1. Filtro 1€
-        let f = pos2(self.fx.filter(x, t), self.fy.filter(y, t));
+        // 1. Filtro 1€ (apagado con suavizado 0: se usa la punta tal cual)
+        let f = if self.s.filter_off() { pos2(x, y) } else { pos2(self.fx.filter(x, t), self.fy.filter(y, t)) };
 
         // 2. Estabilizador de cuerda: el pincel solo avanza cuando la cuerda se tensa.
         let p = match (self.anchor, self.s.stabilizer) {
@@ -436,7 +444,27 @@ impl InkBuilder {
         }
         let (lp, _) = self.last.unwrap();
         let w = self.stroke.points.last().unwrap().w;
-        let ahead = self.velocity * (self.s.prediction_ms / 1000.0);
+        // En las curvas cerradas (letra pequeña) la predicción se pasaría de
+        // largo: se reduce según lo que gira el trazo y nunca adelanta más de
+        // 6 px de pantalla.
+        let pts = &self.stroke.points;
+        let n = pts.len();
+        let seg = |i: usize| vec2(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+        let (a, b) = (seg(n - 1), seg(n - 2));
+        let straight = if a.length() > 1e-4 && b.length() > 1e-4 {
+            (a.normalized().dot(b.normalized())).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        // cos 1 = recto → predicción completa; cos ≤ 0,8 (≥ 37°) → ninguna.
+        let k = ((straight - 0.8) / 0.2).clamp(0.0, 1.0);
+        let mut ahead = self.velocity * (self.s.prediction_ms / 1000.0) * k;
+        if ahead.length() > 6.0 {
+            ahead = ahead.normalized() * 6.0;
+        }
+        if ahead.length() < 0.5 {
+            return Vec::new();
+        }
         (1..=3)
             .map(|k| {
                 let q = self.to_world(lp + ahead * (k as f32 / 3.0));
@@ -963,7 +991,8 @@ mod tests {
 
     #[test]
     fn real_pressure_changes_width() {
-        let s = InkSettings::default();
+        // Solo la presión: sin afinado ni completar el final.
+        let s = InkSettings { end_taper: 0.0, finish_to_pen: false, ..Default::default() };
         let mut b = InkBuilder::new(&s, Color32::BLACK, false, 10.0, Vec2::ZERO, 1.0);
         b.pen_sample(0.0, 0.0, Some(0.0), 0.0);
         b.pen_sample(10.0, 0.0, Some(1.0), 0.01);
@@ -1032,5 +1061,56 @@ mod tests {
         println!("antes: {old_ms:7.2} ms/frame  ({old_tris} triángulos)");
         println!("ahora: {new_ms:7.2} ms/frame  ({new_tris} triángulos) + {build_ms:.1} ms una sola vez para la caché");
         println!("mejora: ×{:.1}", old_ms / new_ms);
+    }
+}
+
+#[cfg(test)]
+mod medida_letra_pequena {
+    use super::*;
+
+    /// Letra pequeña sintética: bucles de 5 px de radio (como una «e» de
+    /// 10 px) a ~120 px/s, muestreados a 133 Hz como la tableta.
+    pub fn bucles() -> Vec<(f32, f32, f64)> {
+        let mut v = Vec::new();
+        for k in 0..400 {
+            let t = k as f64 / 133.0;
+            let a = t as f32 * 2.0 * std::f32::consts::PI * 3.5; // 3,5 bucles/s
+            let x = 100.0 + t as f32 * 40.0 + a.cos() * 5.0;
+            let y = 100.0 + a.sin() * 5.0;
+            v.push((x, y, t));
+        }
+        v
+    }
+
+    /// Desvío máximo y medio (px) de los puntos del trazo respecto a la punta real.
+    pub fn desvio(s: &InkSettings) -> (f32, f32) {
+        let raw = bucles();
+        let mut b = InkBuilder::new(s, Color32::BLACK, false, 2.0, Vec2::ZERO, 1.0);
+        let mut max: f32 = 0.0;
+        let mut sum = 0.0;
+        let mut n = 0;
+        for &(x, y, t) in &raw {
+            b.pen_sample(x, y, Some(0.6), t);
+            if let Some(p) = b.stroke.points.last() {
+                let d = ((p.x - x).powi(2) + (p.y - y).powi(2)).sqrt();
+                max = max.max(d);
+                sum += d;
+                n += 1;
+            }
+        }
+        (max, sum / n as f32)
+    }
+
+    #[test]
+    #[ignore]
+    fn medir() {
+        for (name, s) in [
+            ("tus ajustes (suavizado 0)", InkSettings { smoothing: 0.0, responsiveness: 0.0, ..Default::default() }),
+            ("por defecto (0,1)", InkSettings::default()),
+            ("suavizado 0,5", InkSettings { smoothing: 0.5, ..Default::default() }),
+        ] {
+            let (m, a) = desvio(&s);
+            eprintln!("{name}: desvío máx {m:.2} px, medio {a:.2} px");
+        }
     }
 }

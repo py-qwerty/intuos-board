@@ -800,7 +800,7 @@ impl Pizarra {
 
                     section(ui, "Suavizado (filtro 1€)");
                     ui.add(egui::Slider::new(&mut self.ink.smoothing, 0.0..=1.0).text("suavizado"))
-                        .on_hover_text("Quita el temblor de la mano. Más alto = líneas más limpias al ir despacio.");
+                        .on_hover_text("0 = sin filtro: la línea va exactamente por donde pasa la punta (lo mejor para letra pequeña). Más alto = quita temblor, pero redondea las letras pequeñas.");
                     ui.add(egui::Slider::new(&mut self.ink.responsiveness, 0.0..=1.0).text("respuesta rápida"))
                         .on_hover_text("Reduce el retraso cuando mueves el lápiz deprisa.");
                     ui.add(egui::Slider::new(&mut self.ink.stabilizer, 0.0..=60.0).suffix(" px").text("estabilizador"))
