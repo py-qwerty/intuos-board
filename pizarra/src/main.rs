@@ -11,6 +11,7 @@ mod pdf;
 mod pdf_doc;
 mod pen;
 mod projects;
+mod shapes;
 mod theme;
 mod touch;
 

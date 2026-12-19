@@ -9,6 +9,8 @@
 //!   → estabilizador de cuerda (opcional, "lazy brush")
 //!   → presión real o simulada por velocidad → curva de presión → grosor
 //!   → puntos guardados (mundo)
+//!   → forma automática (opcional): si el trazo parece una recta, un círculo…
+//!     se cambia por la figura limpia (ver `shapes.rs`)
 //!   → Catmull-Rom centrípeta (curva suave entre puntos)
 //!   → muestras con normal y semigrosor (Geometry, se guarda en caché)
 //!   → malla con bordes suavizados de 1 px (emit, cada frame, muy barato)
@@ -123,6 +125,19 @@ pub struct InkSettings {
     pub inertia: f32,
     /// Qué hace cada gesto de varios dedos.
     pub gestures: crate::gestures::GestureMap,
+
+    // --- Formas
+    /// Forma automática: mantener el lápiz quieto al final del trazo lo
+    /// convierte en la figura que parece (recta, círculo, rectángulo…).
+    pub auto_shape_hold: bool,
+    /// Cuánto hay que quedarse quieto (segundos).
+    pub auto_shape_hold_secs: f32,
+    /// 0 = solo figuras muy bien hechas, 1 = muy permisivo.
+    pub auto_shape_tolerance: f32,
+    /// Enderezar al soltar: sin esperar, pero solo si el parecido es muy bueno.
+    pub straighten_on_lift: bool,
+    /// Figura elegida en la herramienta «Formas».
+    pub shape_kind: crate::shapes::ShapeKind,
 }
 
 impl Default for InkSettings {
@@ -156,6 +171,11 @@ impl Default for InkSettings {
             show_touch_cross: true,
             inertia: 0.0,
             gestures: Default::default(),
+            auto_shape_hold: true,
+            auto_shape_hold_secs: 0.5,
+            auto_shape_tolerance: 0.5,
+            straighten_on_lift: false,
+            shape_kind: Default::default(),
         }
     }
 }
@@ -277,6 +297,9 @@ pub struct InkBuilder {
     base_width: f32,
     view_origin: Vec2,
     zoom: f32,
+    /// El trazo ya se convirtió en una figura: no admite más muestras y se
+    /// entrega tal cual al terminar.
+    frozen: bool,
     pub stroke: Stroke,
 }
 
@@ -297,6 +320,7 @@ impl InkBuilder {
             base_width: width / zoom,
             view_origin,
             zoom,
+            frozen: false,
             stroke: Stroke { points: Vec::new(), color: color.to_array(), highlighter, cache: Default::default() },
         }
     }
@@ -311,12 +335,41 @@ impl InkBuilder {
         ((p.to_vec2() - self.view_origin) / self.zoom).to_pos2()
     }
 
+    /// Última posición real de la punta (pantalla), sin filtrar. La usa la
+    /// forma automática para saber si el lápiz está quieto.
+    pub fn raw_pos(&self) -> Option<Pos2> {
+        self.raw_last
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// Forma automática: si el trazo se parece a una figura, lo sustituye por
+    /// ella y lo congela. `strict`: modo exigente (al soltar). Devuelve si
+    /// encontró algo; si no, el trazo queda intacto.
+    pub fn try_snap(&mut self, strict: bool) -> bool {
+        if self.frozen {
+            return false;
+        }
+        let Some((_, pts)) = crate::shapes::snap_stroke(&self.stroke.points, self.zoom, self.s.auto_shape_tolerance, strict) else {
+            return false;
+        };
+        self.stroke.points = pts;
+        self.stroke.cache = Default::default();
+        self.frozen = true;
+        true
+    }
+
     /// Punto de entrada de cada muestra del lápiz.
     ///
     /// `x, y`: pantalla (puntos). `pressure`: 0..1 si el driver la da (la
     /// tableta tiene 1024 niveles), `None` si viene como ratón. `t`: segundos.
     pub fn pen_sample(&mut self, x: f32, y: f32, pressure: Option<f32>, t: f64) {
         self.raw_last = Some(pos2(x, y));
+        if self.frozen {
+            return; // ya es una figura: lo que se mueva el lápiz no la cambia
+        }
         // 1. Filtro 1€
         let f = pos2(self.fx.filter(x, t), self.fy.filter(y, t));
 
@@ -378,7 +431,7 @@ impl InkBuilder {
 
     /// Puntos provisionales por delante del lápiz (no se guardan).
     pub fn predicted(&self) -> Vec<StrokePoint> {
-        if !self.s.prediction || self.stroke.points.len() < 3 || self.velocity.length() < 60.0 {
+        if self.frozen || !self.s.prediction || self.stroke.points.len() < 3 || self.velocity.length() < 60.0 {
             return Vec::new();
         }
         let (lp, _) = self.last.unwrap();
@@ -393,8 +446,15 @@ impl InkBuilder {
     }
 
     pub fn finish(mut self) -> Option<Stroke> {
+        if self.frozen {
+            return Some(self.stroke); // figura ya reconocida: ni completar ni afinar
+        }
         if self.s.finish_to_pen {
             self.catch_up();
+        }
+        // «Enderezar al soltar»: solo si el parecido es muy bueno.
+        if self.s.straighten_on_lift && self.try_snap(true) {
+            return Some(self.stroke);
         }
         if !self.stroke.highlighter {
             match self.s.tip {
@@ -844,6 +904,61 @@ mod tests {
         let end = st.points.last().unwrap().x;
         assert!(end < 297.0 - 15.0, "fin {end}");
         assert!(st.points.iter().all(|p| p.w > 0.0));
+    }
+
+    #[test]
+    fn holding_still_snaps_the_stroke_to_a_line() {
+        // Recta a mano (con algo de barriga). `try_snap` es lo que llama la app
+        // cuando el lápiz lleva un rato quieto.
+        let mut b = InkBuilder::new(&InkSettings::default(), Color32::BLACK, false, 4.0, Vec2::ZERO, 1.0);
+        for k in 0..=80 {
+            let u = k as f32 / 80.0;
+            b.pen_sample(100.0 + 300.0 * u, 100.0 + 90.0 * u + 6.0 * (u * PI).sin(), Some(0.6), k as f64 * 0.008);
+        }
+        assert!(b.try_snap(false) && b.is_frozen());
+        // Congelado: moverse después no añade nada, ni hay predicción.
+        let n = b.stroke.points.len();
+        b.pen_sample(900.0, 900.0, Some(0.6), 2.0);
+        assert_eq!(b.stroke.points.len(), n);
+        assert!(b.predicted().is_empty());
+        let st = b.finish().unwrap();
+        // Recta perfecta entre los extremos, grosor constante (extremos redondos).
+        let (p0, p1) = (st.points[0], *st.points.last().unwrap());
+        let (dx, dy) = (p1.x - p0.x, p1.y - p0.y);
+        let len = (dx * dx + dy * dy).sqrt();
+        assert!(len > 290.0);
+        for p in &st.points {
+            let off = ((p.x - p0.x) * dy - (p.y - p0.y) * dx).abs() / len;
+            assert!(off < 0.01, "punto fuera de la recta: {off}");
+            assert!((p.w - p0.w).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn straighten_on_lift_only_when_enabled_and_very_straight() {
+        let run = |straighten_on_lift: bool, bow: f32| {
+            let s = InkSettings { straighten_on_lift, ..Default::default() };
+            let mut b = InkBuilder::new(&s, Color32::BLACK, false, 4.0, Vec2::ZERO, 1.0);
+            for k in 0..=80 {
+                let u = k as f32 / 80.0;
+                b.pen_sample(100.0 + 300.0 * u, 200.0 + bow * (u * PI).sin(), Some(0.6), k as f64 * 0.008);
+            }
+            let pts = b.finish().unwrap().points;
+            pts.iter().map(|p| (p.y - 200.0).abs()).fold(0.0, f32::max)
+        };
+        assert!(run(false, 3.0) > 1.0, "apagado: el trazo se queda como se dibujó");
+        assert!(run(true, 3.0) < 0.01, "casi recto: se endereza");
+        assert!(run(true, 25.0) > 10.0, "curva clara: no se toca");
+    }
+
+    #[test]
+    fn old_settings_files_still_load() {
+        // Un ajustes.json de antes de las formas: los campos nuevos toman su valor por defecto.
+        let s: InkSettings = serde_json::from_str(r#"{"smoothing":0.3,"tip":"Round"}"#).unwrap();
+        assert_eq!(s.smoothing, 0.3);
+        assert!(s.auto_shape_hold && !s.straighten_on_lift);
+        assert_eq!(s.auto_shape_hold_secs, 0.5);
+        assert_eq!(s.shape_kind, crate::shapes::ShapeKind::Line);
     }
 
     #[test]

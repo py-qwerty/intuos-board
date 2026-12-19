@@ -85,6 +85,7 @@ pub enum Icon {
     Eraser,
     Text,
     Select,
+    Shapes,
     Undo,
     Redo,
     Image,
@@ -122,6 +123,11 @@ impl Icon {
             Icon::Select => {
                 let pts = vec![at(0.2, 0.05), at(0.2, 0.85), at(0.42, 0.65), at(0.58, 0.98), at(0.7, 0.92), at(0.55, 0.6), at(0.82, 0.6)];
                 p.add(Shape::closed_line(pts, s));
+            }
+            Icon::Shapes => {
+                // Un cuadrado y, montado encima, un círculo.
+                p.rect_stroke(Rect::from_min_max(at(0.04, 0.36), at(0.62, 0.96)), 2.0, s, egui::StrokeKind::Middle);
+                p.circle_stroke(at(0.66, 0.34), r.width() * 0.3, s);
             }
             Icon::Undo | Icon::Redo => {
                 let flip = matches!(self, Icon::Redo);
