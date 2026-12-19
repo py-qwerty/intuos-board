@@ -86,6 +86,8 @@ pub enum Icon {
     Text,
     Select,
     Shapes,
+    /// Figuras de diagrama (panel «Figuras»).
+    Nodes,
     Undo,
     Redo,
     Image,
@@ -128,6 +130,12 @@ impl Icon {
                 // Un cuadrado y, montado encima, un círculo.
                 p.rect_stroke(Rect::from_min_max(at(0.04, 0.36), at(0.62, 0.96)), 2.0, s, egui::StrokeKind::Middle);
                 p.circle_stroke(at(0.66, 0.34), r.width() * 0.3, s);
+            }
+            Icon::Nodes => {
+                // Dos cajas unidas por una línea: un diagrama en pequeño.
+                p.rect_stroke(Rect::from_min_max(at(0.0, 0.04), at(0.46, 0.4)), 2.0, s, egui::StrokeKind::Middle);
+                p.rect_stroke(Rect::from_min_max(at(0.54, 0.6), at(1.0, 0.96)), 2.0, s, egui::StrokeKind::Middle);
+                p.add(Shape::line(vec![at(0.23, 0.4), at(0.23, 0.78), at(0.54, 0.78)], s));
             }
             Icon::Undo | Icon::Redo => {
                 let flip = matches!(self, Icon::Redo);

@@ -72,8 +72,7 @@ impl Pizarra {
         let stroke = self.drag_stroke();
         self.shapes.drag = None;
         if let Some(st) = stroke {
-            self.checkpoint();
-            self.doc.items.push(Item::Stroke(st));
+            self.push_stroke(st);
         }
     }
 

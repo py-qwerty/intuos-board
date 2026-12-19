@@ -135,6 +135,7 @@ impl Doc {
                     Rect::from_min_size(pos2(t.pos[0], t.pos[1]), vec2(t.size * cols * 0.55, t.size * 1.3 * lines))
                 }
                 Item::Image(im) => Rect::from_min_size(pos2(im.pos[0], im.pos[1]), vec2(im.size[0], im.size[1])),
+                Item::Node(n) => n.bounds(),
             };
             b = b.union(r);
         }
@@ -147,6 +148,8 @@ pub enum Item {
     Stroke(Stroke),
     Text(TextBox),
     Image(ImageItem),
+    /// Figura de diagrama editable (caja, zona, icono…): ver `nodes.rs`.
+    Node(crate::nodes::Node),
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -167,6 +170,10 @@ pub struct Stroke {
     /// Curva ya calculada (no se guarda en el archivo).
     #[serde(skip)]
     pub cache: GeomCache,
+    /// «Escrito encima»: identificador de la nota adhesiva (`nodes.rs`) a la
+    /// que pertenece el trazo. Se mueve, se duplica y se borra con ella.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u64>,
 }
 
 /// Caché de la geometría de un trazo. Se vacía cuando cambian sus puntos.
@@ -262,6 +269,7 @@ mod tests {
             color: [255, 214, 10, 90],
             highlighter: true,
             cache: Default::default(),
+            parent: None,
         }));
         doc
     }

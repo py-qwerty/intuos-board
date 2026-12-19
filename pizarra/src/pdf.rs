@@ -6,6 +6,9 @@
 //!   que se ve en pantalla), así que se pueden ampliar sin perder calidad.
 //! - El texto va como texto real (Helvetica), se puede seleccionar y buscar.
 //! - Las imágenes se incrustan como JPEG.
+//! - Las figuras de diagrama (`nodes.rs`) van como vectores: las mismas
+//!   polilíneas que se pintan en pantalla, con su relleno, sus rayas y su
+//!   texto centrado. Las zonas, debajo de todo lo demás (como en pantalla).
 //!
 //! Unidades: el mundo usa 96 px por pulgada y el PDF 72 pt, así que 1 px = 0,75 pt.
 //!
@@ -20,6 +23,7 @@
 use crate::background::{Background, Pattern};
 use crate::ink;
 use crate::model::{Doc, Item};
+use crate::nodes::{self, Node};
 use eframe::egui::{pos2, vec2, Pos2, Rect, Vec2};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::PI;
@@ -204,57 +208,197 @@ fn page_content(doc: &Doc, page: Rect, m: [f32; 6], images: &BTreeSet<u64>, alph
         background(&mut c, page, doc.background, alphas);
     }
 
-    for it in &doc.items {
-        match it {
-            Item::Stroke(s) => {
-                let k = s.bounds();
-                if !Rect::from_min_max(pos2(k[0], k[1]), pos2(k[2], k[3])).intersects(page) {
-                    continue;
-                }
-                let g = ink::build_geometry(&s.points, 0.75, 1.0);
-                set_fill(&mut c, s.color, alphas);
-                outline(&mut c, &g.samples);
-                c.push_str("f\n");
-                drawn += 1;
-            }
-            Item::Text(t) => {
-                // Caja aproximada (generosa) solo para saltarse las otras páginas.
-                let lines = t.text.lines().count().max(1) as f32;
-                let cols = t.text.lines().map(|l| l.chars().count()).max().unwrap_or(1).max(1) as f32;
-                let r = Rect::from_min_size(pos2(t.pos[0], t.pos[1]), vec2(t.size * cols, t.size * 1.3 * lines));
-                if !r.intersects(page) {
-                    continue;
-                }
-                set_fill(&mut c, t.color, alphas);
-                for (i, line) in t.text.lines().enumerate() {
-                    let baseline = t.pos[1] + t.size * (0.8 + 1.2 * i as f32);
-                    let _ = writeln!(
-                        c,
-                        "BT /PzF1 {} Tf 1 0 0 -1 {} {} Tm ({}) Tj ET",
-                        f(t.size),
-                        f(t.pos[0]),
-                        f(baseline),
-                        pdf_text(line)
-                    );
-                }
-                drawn += 1;
-            }
-            Item::Image(im) => {
-                let r = Rect::from_min_size(pos2(im.pos[0], im.pos[1]), vec2(im.size[0], im.size[1]));
-                if !r.intersects(page) {
-                    continue;
-                }
-                if images.contains(&im.id) {
-                    c.push_str("/PzGS255 gs\n");
-                    alphas.insert(255);
-                    let _ = writeln!(c, "q {} 0 0 {} {} {} cm /PzIm{} Do Q", f(r.width()), f(-r.height()), f(r.min.x), f(r.max.y), im.id);
+    // Dos pasadas, como en pantalla: primero las zonas (DMZ, LAN…), que son
+    // el "suelo" del diagrama, y después todo lo demás en su orden.
+    for zones in [true, false] {
+        for it in &doc.items {
+            match it {
+                // Las zonas van en la primera pasada; todo lo demás, en la segunda.
+                Item::Node(n) => {
+                    if n.is_zone() != zones || !n.bounds().intersects(page) {
+                        continue;
+                    }
+                    node(&mut c, n, alphas);
                     drawn += 1;
+                }
+                _ if zones => {}
+                Item::Stroke(s) => {
+                    let k = s.bounds();
+                    if !Rect::from_min_max(pos2(k[0], k[1]), pos2(k[2], k[3])).intersects(page) {
+                        continue;
+                    }
+                    let g = ink::build_geometry(&s.points, 0.75, 1.0);
+                    set_fill(&mut c, s.color, alphas);
+                    outline(&mut c, &g.samples);
+                    c.push_str("f\n");
+                    drawn += 1;
+                }
+                Item::Text(t) => {
+                    // Caja aproximada (generosa) solo para saltarse las otras páginas.
+                    let lines = t.text.lines().count().max(1) as f32;
+                    let cols = t.text.lines().map(|l| l.chars().count()).max().unwrap_or(1).max(1) as f32;
+                    let r = Rect::from_min_size(pos2(t.pos[0], t.pos[1]), vec2(t.size * cols, t.size * 1.3 * lines));
+                    if !r.intersects(page) {
+                        continue;
+                    }
+                    set_fill(&mut c, t.color, alphas);
+                    for (i, line) in t.text.lines().enumerate() {
+                        let baseline = t.pos[1] + t.size * (0.8 + 1.2 * i as f32);
+                        let _ = writeln!(
+                            c,
+                            "BT /PzF1 {} Tf 1 0 0 -1 {} {} Tm ({}) Tj ET",
+                            f(t.size),
+                            f(t.pos[0]),
+                            f(baseline),
+                            pdf_text(line)
+                        );
+                    }
+                    drawn += 1;
+                }
+                Item::Image(im) => {
+                    let r = Rect::from_min_size(pos2(im.pos[0], im.pos[1]), vec2(im.size[0], im.size[1]));
+                    if !r.intersects(page) {
+                        continue;
+                    }
+                    if images.contains(&im.id) {
+                        c.push_str("/PzGS255 gs\n");
+                        alphas.insert(255);
+                        let _ = writeln!(c, "q {} 0 0 {} {} {} cm /PzIm{} Do Q", f(r.width()), f(-r.height()), f(r.min.x), f(r.max.y), im.id);
+                        drawn += 1;
+                    }
                 }
             }
         }
     }
     c.push_str("Q\n");
     (c, drawn)
+}
+
+/// Una figura de diagrama: sus polilíneas (relleno y borde) y su texto.
+///
+/// Va entre `q` y `Q` (guardar/restaurar estado) para que las rayas y las
+/// uniones redondeadas no se le peguen a lo que se dibuje después.
+fn node(c: &mut String, n: &Node, alphas: &mut BTreeSet<u8>) {
+    c.push_str("q 1 j 1 J\n");
+    for p in nodes::node_paths(n) {
+        if p.pts.len() < 2 {
+            continue;
+        }
+        let trace = |c: &mut String| {
+            let _ = writeln!(c, "{} {} m", f(p.pts[0].x), f(p.pts[0].y));
+            for q in &p.pts[1..] {
+                let _ = writeln!(c, "{} {} l", f(q.x), f(q.y));
+            }
+            if p.closed {
+                c.push_str("h\n");
+            }
+        };
+        if let Some(fill) = p.fill.filter(|_| p.closed && p.pts.len() >= 3) {
+            set_fill(c, fill, alphas);
+            trace(c);
+            c.push_str("f\n");
+        }
+        if let Some(stroke) = p.stroke.filter(|_| p.width > 0.0) {
+            set_stroke(c, stroke, alphas);
+            let _ = writeln!(c, "{} w", f(p.width));
+            if p.dashed {
+                // Operador `d`: [raya hueco] y por dónde empieza el patrón.
+                let (dash, gap) = nodes::dash_pattern(p.width);
+                let _ = writeln!(c, "[{} {}] 0 d", f(dash), f(gap));
+            }
+            trace(c);
+            c.push_str("S\n");
+            if p.dashed {
+                c.push_str("[] 0 d\n");
+            }
+        }
+    }
+    node_text(c, n, alphas);
+    c.push_str("Q\n");
+}
+
+/// Texto de una figura: partido en líneas al ancho disponible y centrado
+/// (o arriba a la izquierda en las zonas), midiendo con los anchos de Helvetica.
+fn node_text(c: &mut String, n: &Node, alphas: &mut BTreeSet<u8>) {
+    if n.text.trim().is_empty() {
+        return;
+    }
+    let area = n.text_area();
+    let size = n.text_size;
+    let lines = nodes::wrap_text(&n.text, area.rect.width(), |s| helvetica_width(s, size));
+    let line_h = size * 1.2;
+    let top = if area.center_v { area.rect.center().y - line_h * lines.len() as f32 / 2.0 } else { area.rect.min.y };
+    // Nota inclinada: el texto gira con el papel alrededor de su centro. La
+    // matriz `cm` es ese giro (horario, con la Y del mundo hacia abajo).
+    let ang = n.rotation();
+    if ang != 0.0 {
+        let (sin, cos) = ang.sin_cos();
+        let k = n.rect().center();
+        let _ = writeln!(c, "{cos:.5} {sin:.5} {:.5} {cos:.5} {} {} cm", -sin, f(k.x - cos * k.x + sin * k.y), f(k.y - sin * k.x - cos * k.y));
+    }
+    set_fill(c, n.text_color(), alphas);
+    for (i, line) in lines.iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let x = if area.center_h { area.rect.center().x - helvetica_width(line, size) / 2.0 } else { area.rect.min.x };
+        // La línea base queda a ~0,86 del alto de letra desde arriba del renglón.
+        let baseline = top + line_h * i as f32 + size * 0.86;
+        let _ = writeln!(c, "BT /PzF1 {} Tf 1 0 0 -1 {} {} Tm ({}) Tj ET", f(size), f(x), f(baseline), pdf_text(line));
+    }
+}
+
+/// Ancho de un texto en Helvetica al tamaño `size`.
+///
+/// Un PDF con las fuentes estándar no trae sus medidas: hay que saberlas.
+/// La tabla son los anchos oficiales (en milésimas del tamaño de letra) de
+/// los caracteres ASCII del 32 (espacio) al 126 (~). Las letras con tilde
+/// miden lo mismo que sin ella.
+pub fn helvetica_width(s: &str, size: f32) -> f32 {
+    #[rustfmt::skip]
+    const W: [u16; 95] = [
+        278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, // espacio ! " # $ % & ' ( ) * + , - . /
+        556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, // 0-9 : ; < = > ?
+        1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, // @ A-O
+        667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, // P-Z [ \ ] ^ _
+        333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, // ` a-o
+        556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,      // p-z { | } ~
+    ];
+    let units: u32 = s
+        .chars()
+        .map(|ch| {
+            // Letra con tilde o diéresis → la letra base.
+            let base = match ch {
+                'á' | 'à' | 'ä' | 'â' | 'ã' => 'a',
+                'é' | 'è' | 'ë' | 'ê' => 'e',
+                'í' | 'ì' | 'ï' | 'î' => '\u{131}', // la i sin punto mide 278
+                'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+                'ú' | 'ù' | 'ü' | 'û' => 'u',
+                'ñ' => 'n',
+                'ç' => 'c',
+                'Á' | 'À' | 'Ä' | 'Â' | 'Ã' => 'A',
+                'É' | 'È' | 'Ë' | 'Ê' => 'E',
+                'Í' | 'Ì' | 'Ï' | 'Î' => 'I',
+                'Ó' | 'Ò' | 'Ö' | 'Ô' | 'Õ' => 'O',
+                'Ú' | 'Ù' | 'Ü' | 'Û' => 'U',
+                'Ñ' => 'N',
+                'Ç' => 'C',
+                other => other,
+            };
+            match base {
+                '\u{131}' => 278,
+                '¿' => 611,
+                '¡' => 333,
+                '·' | '•' => 278,
+                '–' => 556,
+                '—' | '…' => 1000,
+                '€' => 556,
+                c if (' '..='~').contains(&c) => W[c as usize - 32] as u32,
+                _ => 556, // desconocido: un ancho medio
+            }
+        })
+        .sum();
+    units as f32 * size / 1000.0
 }
 
 /// Papel y patrón de la página (con pasos fijos, como a zoom 100 %).
@@ -644,7 +788,7 @@ mod tests {
     fn sample_doc(layout: Layout) -> Doc {
         let mut doc = Doc { layout, ..Default::default() };
         let points = (0..40).map(|i| StrokePoint { x: 100.0 + i as f32 * 10.0, y: 200.0 + (i as f32 * 0.3).sin() * 40.0, w: 4.0 }).collect();
-        doc.items.push(Item::Stroke(Stroke { points, color: [20, 20, 20, 255], highlighter: false, cache: Default::default() }));
+        doc.items.push(Item::Stroke(Stroke { points, color: [20, 20, 20, 255], highlighter: false, cache: Default::default(), parent: None }));
         doc.items.push(Item::Text(TextBox { pos: [100.0, 400.0], text: "Hola, ¿qué tal? (año 2026)".into(), size: 28.0, color: [10, 10, 10, 255] }));
         doc
     }
@@ -677,6 +821,232 @@ mod tests {
 }
 
 #[cfg(test)]
+mod node_tests {
+    use super::*;
+    use crate::icons::IconKind;
+    use crate::model::{Layout, A4_H, PAGE_GAP};
+    use crate::nodes::NodeKind;
+
+    /// Un diagrama pequeño: una zona DMZ con un servidor dentro, una nube y un rombo.
+    fn diagram(layout: Layout) -> Doc {
+        let mut doc = Doc { layout, ..Default::default() };
+        let mut add = |kind: NodeKind, x: f32, y: f32, text: &str, tweak: &dyn Fn(&mut Node)| {
+            let id = doc.new_id();
+            let mut n = Node::new(id, kind, pos2(x, y), [200, 30, 30, 255]);
+            n.text = text.into();
+            tweak(&mut n);
+            doc.items.push(Item::Node(n));
+        };
+        add(NodeKind::Icon(IconKind::Server), 300.0, 300.0, "Servidor web", &|_| {});
+        add(NodeKind::Cloud, 600.0, 200.0, "Internet", &|n| n.fill = Some(nodes::tint(n.stroke)));
+        add(NodeKind::Diamond, 600.0, 400.0, "¿Permitido?", &|n| n.rect[2] = 260.0);
+        // La zona se añade la última, pero debe dibujarse la primera.
+        add(NodeKind::Zone, 320.0, 320.0, "DMZ", &|_| {});
+        doc
+    }
+
+    #[test]
+    fn nodes_are_exported_as_vectors_with_fill_dashes_and_text() {
+        let doc = diagram(Layout::A4 { pages: 1, landscape: false });
+        let pdf = render(&doc).unwrap();
+        let s = String::from_utf8_lossy(&pdf);
+        // Estructura válida: lopdf lo abre y tiene su página.
+        let parsed = lopdf::Document::load_mem(&pdf).expect("PDF válido");
+        assert_eq!(parsed.get_pages().len(), 1);
+        // Relleno translúcido (y declarado en los recursos), rayas y texto.
+        let gs = format!("/PzGS{}", nodes::TINT_ALPHA);
+        assert!(s.contains(&format!("{gs} gs")) && s.contains(&format!("{gs} <<")), "falta el relleno suave");
+        assert!(s.contains("] 0 d\n") && s.contains("[] 0 d"), "la zona va a rayas y luego se quitan");
+        for text in ["(DMZ) Tj", "(Servidor web) Tj", "(Internet) Tj", "(\\277Permitido?) Tj"] {
+            assert!(s.contains(text), "falta {text}");
+        }
+        // La zona, aunque sea el último elemento, va debajo: sale antes en el contenido.
+        assert!(s.find("(DMZ) Tj").unwrap() < s.find("(Servidor web) Tj").unwrap());
+        // Cada figura va aislada entre q y Q.
+        assert_eq!(s.matches("q 1 j 1 J").count(), 4);
+    }
+
+    #[test]
+    fn node_text_is_centered_with_helvetica_metrics() {
+        // "Hola": H 722 + o 556 + l 222 + a 556 = 2056 milésimas.
+        assert!((helvetica_width("Hola", 10.0) - 20.56).abs() < 1e-3);
+        // Las tildes no cambian el ancho; la í mide como la i sin punto.
+        assert_eq!(helvetica_width("añó", 10.0), helvetica_width("ano", 10.0));
+        assert!((helvetica_width("í", 1000.0) - 278.0).abs() < 1e-2);
+        // Un rectángulo de 200 de ancho centrado en x = 500: el texto empieza
+        // en 500 - ancho/2.
+        let mut doc = Doc::default();
+        let mut n = Node::new(1, NodeKind::Rect, pos2(500.0, 300.0), [0, 0, 0, 255]);
+        n.rect = [400.0, 250.0, 200.0, 100.0];
+        n.text = "Hola".into();
+        n.text_size = 20.0;
+        doc.items.push(Item::Node(n));
+        let s = String::from_utf8_lossy(&render(&doc).unwrap()).into_owned();
+        let x = 500.0 - helvetica_width("Hola", 20.0) / 2.0;
+        assert!(s.contains(&format!("Tm (Hola) Tj")) && s.contains(&format!("1 0 0 -1 {} ", f(x))), "x esperada {}", f(x));
+    }
+
+    #[test]
+    fn long_text_wraps_inside_the_shape() {
+        let mut doc = Doc::default();
+        let mut n = Node::new(1, NodeKind::Rect, pos2(0.0, 0.0), [0, 0, 0, 255]);
+        n.text = "Servidor de correo interno".into();
+        doc.items.push(Item::Node(n));
+        let s = String::from_utf8_lossy(&render(&doc).unwrap()).into_owned();
+        assert!(s.matches(" Tj ET").count() >= 2, "debía partirse en varias líneas");
+        assert!(!s.contains("(Servidor de correo interno)"));
+    }
+
+    #[test]
+    fn infinite_canvas_page_wraps_the_nodes_and_each_a4_page_gets_only_its_own() {
+        // Lienzo infinito: una página alrededor de las figuras.
+        let pdf = render(&diagram(Layout::Infinite)).unwrap();
+        assert!(String::from_utf8_lossy(&pdf).contains("/Count 1"));
+        // A4 de dos páginas con una figura en la segunda: solo sale allí.
+        let mut doc = Doc { layout: Layout::A4 { pages: 2, landscape: false }, ..Default::default() };
+        let mut n = Node::new(1, NodeKind::Ellipse, pos2(300.0, A4_H + PAGE_GAP + 300.0), [0, 0, 0, 255]);
+        n.text = "segunda".into();
+        doc.items.push(Item::Node(n));
+        let pdf = render(&doc).unwrap();
+        let parsed = lopdf::Document::load_mem(&pdf).unwrap();
+        let pages = parsed.get_pages();
+        let content = |k: u32| String::from_utf8_lossy(&parsed.get_page_content(pages[&k])).into_owned();
+        assert!(!content(1).contains("(segunda)") && content(2).contains("(segunda)"));
+    }
+
+    /// De punta a punta con Quartz: el PDF se dibuja y cada cosa está en su
+    /// sitio, con la zona por debajo de la figura que contiene.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exported_nodes_render_where_they_are_and_zones_stay_behind() {
+        use crate::background::Paper;
+        let mut doc = Doc { layout: Layout::A4 { pages: 1, landscape: false }, ..Default::default() };
+        doc.background = Background { pattern: Pattern::Plain, paper: Paper::White };
+        // Caja roja maciza de (100,100) a (200,160)…
+        let mut caja = Node::new(1, NodeKind::Rect, pos2(150.0, 130.0), [255, 0, 0, 255]);
+        caja.rect = [100.0, 100.0, 100.0, 60.0];
+        caja.fill = Some([255, 0, 0, 255]);
+        doc.items.push(Item::Node(caja));
+        // …y, añadida DESPUÉS, una zona azul maciza que la envuelve.
+        let mut zona = Node::new(2, NodeKind::Zone, pos2(200.0, 200.0), [0, 0, 255, 255]);
+        zona.rect = [50.0, 50.0, 300.0, 300.0];
+        zona.fill = Some([0, 0, 255, 255]);
+        doc.items.push(Item::Node(zona));
+        let (w, _, rgba) = crate::pdf_doc::rasterize_page(&render(&doc).unwrap(), 0, 96.0).unwrap();
+        let px = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2]]
+        };
+        let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) < 40);
+        assert!(near(px(150, 130), [255, 0, 0]), "la caja roja, encima de la zona: {:?}", px(150, 130));
+        assert!(near(px(300, 300), [0, 0, 255]), "la zona azul: {:?}", px(300, 300));
+        assert!(near(px(500, 500), [255, 255, 255]), "fuera, papel: {:?}", px(500, 500));
+    }
+
+    /// Nota adhesiva con algo escrito encima: en el PDF va primero el papel
+    /// (opaco, con su sombra translúcida) y después el trazo; el texto gira
+    /// con la nota. Y la opacidad elegida para un relleno llega al PDF.
+    #[test]
+    fn notes_export_under_their_strokes_and_fill_opacity_is_honoured() {
+        use crate::model::{Stroke, StrokePoint};
+        let mut doc = Doc { layout: Layout::A4 { pages: 1, landscape: false }, ..Default::default() };
+        let id = doc.new_id();
+        let mut note = Node::new(id, NodeKind::Note, pos2(300.0, 300.0), [0, 0, 0, 255]);
+        note.tilt = 2.0;
+        note.text = "comprar pan".into();
+        doc.items.push(Item::Node(note));
+        let points = (0..10).map(|k| StrokePoint { x: 260.0 + k as f32 * 8.0, y: 330.0, w: 3.0 }).collect();
+        let mut st = Stroke { points, color: [200, 0, 0, 255], highlighter: false, cache: Default::default(), parent: None };
+        nodes::attach_stroke(&doc.items, &mut st);
+        assert_eq!(st.parent, Some(id));
+        doc.items.push(Item::Stroke(st));
+        // Una caja con relleno verde al 40 % (102 de 255) y borde al 50 % (128).
+        let mut caja = Node::new(doc.new_id(), NodeKind::Rect, pos2(600.0, 600.0), [0, 0, 0, 128]);
+        caja.fill = Some([0, 200, 0, 102]);
+        doc.items.push(Item::Node(caja));
+
+        let s = String::from_utf8_lossy(&render(&doc).unwrap()).into_owned();
+        let paper = s.find("/PzGS255 gs 1.000 0.925 0.510 rg").expect("el papel amarillo, opaco");
+        let ink = s.find("/PzGS255 gs 0.784 0.000 0.000 rg").expect("el trazo rojo");
+        assert!(paper < ink, "el trazo va encima de su nota");
+        assert!(s.contains("/PzGS9 gs 0.000 0.000 0.000 rg"), "sombra translúcida");
+        assert!(s.contains(" cm\n/PzGS255 gs 0.227 0.188 0.094 rg\nBT"), "texto girado con la nota");
+        assert!(s.contains("/PzGS102 gs 0.000 0.784 0.000 rg") && s.contains("/PzGS128 gs 0.000 0.000 0.000 RG"), "opacidades de relleno y borde");
+        for a in [9, 102, 128, 255] {
+            assert!(s.contains(&format!("/PzGS{a} << /ca {:.3}", a as f32 / 255.0)), "falta el estado gráfico de {a}");
+        }
+    }
+
+    /// Un diagrama de muestra con todas las figuras, para verlo con los ojos:
+    /// `DIAGRAMA_MUESTRA=ruta.pdf cargo test -p pizarra diagrama_muestra -- --ignored`
+    #[test]
+    #[ignore]
+    fn diagrama_muestra() {
+        let Ok(path) = std::env::var("DIAGRAMA_MUESTRA") else { return };
+        let mut doc = Doc { layout: Layout::A4 { pages: 1, landscape: true }, ..Default::default() };
+        let kinds = [
+            NodeKind::Rect, NodeKind::RoundRect, NodeKind::Ellipse, NodeKind::Diamond,
+            NodeKind::Cylinder, NodeKind::Document, NodeKind::Note, NodeKind::Cloud,
+        ];
+        let colors = [[28, 28, 30, 255], [10, 132, 255, 255], [255, 69, 58, 255], [40, 180, 80, 255]];
+        for (k, kind) in kinds.into_iter().enumerate() {
+            let c = pos2(160.0 + (k % 4) as f32 * 230.0, 120.0 + (k / 4) as f32 * 160.0);
+            let mut n = Node::new(k as u64 + 1, kind, c, colors[k % 4]);
+            n.text = format!("{kind:?} con un texto algo largo");
+            if k % 2 == 1 && n.fill.is_none() {
+                n.fill = Some(nodes::tint(n.stroke));
+            }
+            n.dashed = k == 2;
+            doc.items.push(Item::Node(n));
+        }
+        for (k, info) in crate::icons::catalog().iter().enumerate() {
+            let c = pos2(160.0 + (k % 8) as f32 * 110.0, 520.0 + (k / 8) as f32 * 120.0);
+            doc.items.push(Item::Node(Node::new(100 + k as u64, NodeKind::Icon(info.kind), c, [28, 28, 30, 255])));
+        }
+        // Notas de colores, torcidas, una con algo escrito encima a mano.
+        for (k, paper) in nodes::NOTE_PAPERS.into_iter().enumerate().skip(1) {
+            let mut n = Node::new(200 + k as u64, NodeKind::Note, pos2(600.0 + k as f32 * 100.0, 480.0 + (k % 2) as f32 * 120.0), [0, 0, 0, 255]);
+            n.rect[2] = 90.0;
+            n.rect[3] = 90.0;
+            n.fill = Some([paper[0], paper[1], paper[2], 255]);
+            n.text = if k == 2 { String::new() } else { "Revisar reglas".into() };
+            n.text_size = 13.0;
+            doc.items.push(Item::Node(n));
+            if k == 2 {
+                let points = (0..40).map(|i| crate::model::StrokePoint { x: 770.0 + i as f32 * 1.5, y: 610.0 + (i as f32 * 0.6).sin() * 12.0, w: 2.5 }).collect();
+                let mut st = crate::model::Stroke { points, color: [200, 30, 30, 255], highlighter: false, cache: Default::default(), parent: None };
+                nodes::attach_stroke(&doc.items, &mut st);
+                doc.items.push(Item::Stroke(st));
+            }
+        }
+        let mut zona = Node::new(99, NodeKind::Zone, pos2(0.0, 0.0), [255, 149, 0, 255]);
+        zona.rect = [90.0, 440.0, 500.0, 190.0];
+        zona.text = "DMZ".into();
+        doc.items.push(Item::Node(zona));
+        std::fs::write(path, render(&doc).unwrap()).unwrap();
+    }
+
+    /// Sobre un PDF importado, las figuras van en la capa de anotaciones.
+    #[test]
+    fn nodes_go_into_the_overlay_of_a_pdf_backed_project() {
+        use crate::model::{PdfSource, A4_W};
+        use std::sync::Arc;
+        let base = render(&diagram(Layout::A4 { pages: 1, landscape: false })).unwrap();
+        let mut doc = Doc { layout: Layout::Pdf { pages: 1 }, pdf: Some(Arc::new(PdfSource { sizes: vec![[A4_W, A4_H]], data: Arc::new(base) })), ..Default::default() };
+        let mut n = Node::new(1, NodeKind::Note, pos2(200.0, 200.0), [0, 0, 0, 255]);
+        n.text = "revisar".into();
+        doc.items.push(Item::Node(n));
+        let out = render(&doc).unwrap();
+        let parsed = lopdf::Document::load_mem(&out).unwrap();
+        let page = parsed.get_pages()[&1];
+        let c = String::from_utf8_lossy(&parsed.get_page_content(page)).into_owned();
+        assert!(c.contains("(revisar) Tj") && c.contains("(DMZ) Tj"), "original + nota");
+        let (res, _) = parsed.get_page_resources(page).unwrap();
+        assert!(parsed.get_dict_in_dict(res.unwrap(), b"ExtGState").unwrap().has(b"PzGS255"));
+    }
+}
+
+#[cfg(test)]
 mod overlay_tests {
     use super::*;
     use crate::model::{Layout, PdfSource, Stroke, StrokePoint, TextBox, A4_H, A4_W, PAGE_GAP};
@@ -694,7 +1064,7 @@ mod overlay_tests {
 
     fn dot(x: f32, y: f32, w: f32, color: [u8; 4]) -> Item {
         let points = vec![StrokePoint { x: x - 1.0, y, w }, StrokePoint { x: x + 1.0, y, w }];
-        Item::Stroke(Stroke { points, color, highlighter: color[3] < 255, cache: Default::default() })
+        Item::Stroke(Stroke { points, color, highlighter: color[3] < 255, cache: Default::default(), parent: None })
     }
 
     /// Proyecto sobre `bytes` con las páginas del tamaño dado (mundo).
@@ -838,7 +1208,7 @@ mod sample {
         for (i, page) in doc.pages().into_iter().enumerate() {
             let y = page.min.y + page.height() * 0.25;
             let hl = (0..30).map(|k| StrokePoint { x: page.min.x + page.width() * (0.15 + 0.7 * k as f32 / 29.0), y, w: 22.0 }).collect();
-            doc.items.push(Item::Stroke(Stroke { points: hl, color: [255, 214, 10, 90], highlighter: true, cache: Default::default() }));
+            doc.items.push(Item::Stroke(Stroke { points: hl, color: [255, 214, 10, 90], highlighter: true, cache: Default::default(), parent: None }));
             let text = format!("Anotado · página {}", i + 1);
             doc.items.push(Item::Text(TextBox { pos: [page.min.x + 30.0, page.min.y + 30.0], text, size: 22.0, color: [220, 30, 30, 255] }));
         }
@@ -869,9 +1239,9 @@ mod sample {
                 StrokePoint { x: 400.0 + t.cos() * (40.0 + t * 12.0), y: 420.0 + t.sin() * (40.0 + t * 12.0), w: 2.0 + 6.0 * (t * 0.7).sin().abs() }
             })
             .collect();
-        doc.items.push(Item::Stroke(Stroke { points, color: [30, 30, 36, 255], highlighter: false, cache: Default::default() }));
+        doc.items.push(Item::Stroke(Stroke { points, color: [30, 30, 36, 255], highlighter: false, cache: Default::default(), parent: None }));
         let hl = (0..30).map(|i| StrokePoint { x: 90.0 + i as f32 * 15.0, y: 150.0, w: 22.0 }).collect();
-        doc.items.push(Item::Stroke(Stroke { points: hl, color: [255, 214, 10, 90], highlighter: true, cache: Default::default() }));
+        doc.items.push(Item::Stroke(Stroke { points: hl, color: [255, 214, 10, 90], highlighter: true, cache: Default::default(), parent: None }));
         doc.items.push(Item::Text(TextBox { pos: [90.0, 120.0], text: "Apuntes de Pizarra — ¿se lee bien?".into(), size: 30.0, color: [10, 90, 200, 255] }));
         doc.items.push(Item::Text(TextBox { pos: [90.0, 1300.0], text: "Página 2: añoranza, pingüino".into(), size: 24.0, color: [20, 20, 20, 255] }));
         std::fs::write(path, render(&doc).unwrap()).unwrap();

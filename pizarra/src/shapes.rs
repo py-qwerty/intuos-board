@@ -259,6 +259,7 @@ pub fn stroke_from(pts: &[Pos2], width: f32, color: [u8; 4], highlighter: bool) 
         color,
         highlighter,
         cache: Default::default(),
+        parent: None,
     }
 }
 

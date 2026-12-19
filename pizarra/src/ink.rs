@@ -333,7 +333,7 @@ impl InkBuilder {
             view_origin,
             zoom,
             frozen: false,
-            stroke: Stroke { points: Vec::new(), color: color.to_array(), highlighter, cache: Default::default() },
+            stroke: Stroke { points: Vec::new(), color: color.to_array(), highlighter, cache: Default::default(), parent: None },
         }
     }
 

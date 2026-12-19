@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 mod shapes_ui;
 mod buttons_ui;
+mod nodes_ui;
 
 const PALETTE: [Color32; 7] = [
     Color32::from_rgb(28, 28, 30),
@@ -146,6 +147,8 @@ pub struct Pizarra {
     builder: Option<InkBuilder>,
     /// Herramienta «Formas» y forma automática.
     shapes: shapes_ui::ShapesUi,
+    /// Figuras de diagrama: panel, arrastre y edición (ver `app/nodes_ui.rs`).
+    nodes: nodes_ui::NodesUi,
     ink: InkSettings,
     last_frame_t: f64,
     perf: Perf,
@@ -222,6 +225,7 @@ impl Pizarra {
             canvas_rect: Rect::NOTHING,
             builder: None,
             shapes: Default::default(),
+            nodes: Default::default(),
             ink: InkSettings::load(),
             last_frame_t: 0.0,
             perf: Perf::default(),
@@ -342,6 +346,7 @@ impl Pizarra {
         self.selected = None;
         self.editing_text = None;
         self.drag = None;
+        self.nodes_reset();
         self.dirty = true;
     }
 
@@ -556,6 +561,10 @@ impl Pizarra {
                                 self.set_tool(t);
                             }
                         }
+                        // Panel «Figuras»: cajas, zonas e iconos para diagramas.
+                        if g.icon_button(ui, self.nodes.panel, "Figuras para diagramas: cajas, zonas, iconos…  (N)", Icon::Nodes).clicked() {
+                            self.toggle_nodes_panel();
+                        }
                         g.separator(ui);
                         for c in PALETTE {
                             if theme::swatch(ui, c, self.color == c, g.dark).clicked() {
@@ -599,6 +608,10 @@ impl Pizarra {
                     });
                 });
             });
+
+        // Figuras de diagrama: panel lateral y propiedades de la seleccionada.
+        self.nodes_panel(ctx);
+        self.node_props(ctx);
 
         // Acciones (arriba a la derecha)
         let actions = egui::Area::new(egui::Id::unique("actions"))
@@ -674,6 +687,8 @@ impl Pizarra {
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("status")));
         let screen = ctx.content_rect();
         let mut y = screen.max.y - 46.0;
+        // Con el panel «Figuras» abierto, los avisos se apartan a su derecha.
+        let left = screen.min.x + 14.0 + self.nodes_panel_inset();
         let green = Color32::from_rgb(48, 209, 88);
         let pen_txt = match (self.pen.status(), self.pen.last) {
             (pen::STATUS_RECEIVING, Some(p)) if p.in_range => {
@@ -693,7 +708,7 @@ impl Pizarra {
         };
         let ok = self.pen.status() != pen::STATUS_SEARCHING;
         let (txt, dot) = (format!("{pen_txt}  ·  {touch_txt}"), if ok { green } else { Color32::from_gray(150) });
-        theme::chip(&painter, pos2(screen.min.x + 14.0, y), &txt, g, Some(dot));
+        theme::chip(&painter, pos2(left, y), &txt, g, Some(dot));
         if self.ink.show_perf {
             let fps = 1.0 / ctx.input(|i| i.stable_dt).max(1e-3);
             y -= 40.0;
@@ -701,11 +716,11 @@ impl Pizarra {
                 "{fps:.0} fps · tinta {:.2} ms · {} trazos visibles · {} vértices",
                 self.perf.paint_ms, self.perf.visible, self.perf.vertices
             );
-            theme::chip(&painter, pos2(screen.min.x + 14.0, y), &txt, g, None);
+            theme::chip(&painter, pos2(left, y), &txt, g, None);
         }
         if let Some((msg, t)) = &self.status {
             if now - t < 3.5 {
-                theme::chip(&painter, pos2(screen.min.x + 14.0, y - 40.0), msg, g, None);
+                theme::chip(&painter, pos2(left, y - 40.0), msg, g, None);
             }
         }
     }
@@ -1417,6 +1432,7 @@ impl Pizarra {
                 }
                 Item::Text(t) => Rect::from_min_size(pos2(t.pos[0], t.pos[1]), vec2(t.size * t.text.chars().count().max(1) as f32 * 0.55, t.size * 1.3)),
                 Item::Image(im) => Rect::from_min_size(pos2(im.pos[0], im.pos[1]), vec2(im.size[0], im.size[1])),
+                Item::Node(n) => n.bounds(),
             };
             b = b.union(r);
         }
@@ -1432,6 +1448,7 @@ impl Pizarra {
 
     fn set_tool(&mut self, t: Tool) {
         self.finish_text_edit();
+        self.finish_node_edit();
         if t != Tool::Select {
             self.selected = None;
         }
@@ -1441,6 +1458,10 @@ impl Pizarra {
     fn recolor_selection(&mut self) {
         let c = self.color.to_array();
         if let Some(i) = self.selected.or(self.editing_text) {
+            if matches!(self.doc.items.get(i), Some(Item::Node(_))) {
+                self.set_node_stroke(i, c);
+                return;
+            }
             if let Some(Item::Text(tb)) = self.doc.items.get(i) {
                 if tb.color != c {
                     self.checkpoint();
@@ -1484,24 +1505,34 @@ impl Pizarra {
                 self.to_screen(origin, pos2(im.pos[0], im.pos[1])),
                 vec2(im.size[0], im.size[1]) * self.zoom,
             ),
+            Item::Node(n) => {
+                let b = n.bounds();
+                Rect::from_min_max(self.to_screen(origin, b.min), self.to_screen(origin, b.max))
+            }
         }
     }
 
+    /// Elemento que hay bajo el punto `p` (pantalla): el de más arriba.
+    ///
+    /// Las zonas de los diagramas se pintan detrás de todo, así que también
+    /// se miran las últimas (y solo se dejan coger por el borde o el título).
     fn hit_test(&self, painter: &egui::Painter, origin: Pos2, p: Pos2) -> Option<usize> {
-        (0..self.doc.items.len()).rev().find(|&i| {
+        let w = self.to_world(origin, p);
+        let hit = |i: usize| {
             let item = &self.doc.items[i];
             let r = self.item_screen_rect(painter, origin, item);
             if !r.expand(4.0).contains(p) {
                 return false;
             }
             match item {
-                Item::Stroke(s) => {
-                    let w = self.to_world(origin, p);
-                    s.points.iter().any(|q| (pos2(q.x, q.y) - w).length() * self.zoom < q.w * self.zoom / 2.0 + 6.0)
-                }
+                Item::Stroke(s) => s.points.iter().any(|q| (pos2(q.x, q.y) - w).length() * self.zoom < q.w * self.zoom / 2.0 + 6.0),
+                Item::Node(n) => n.hit(w, 5.0 / self.zoom),
                 _ => true,
             }
-        })
+        };
+        let is_zone = |i: usize| matches!(&self.doc.items[i], Item::Node(n) if n.is_zone());
+        let n = self.doc.items.len();
+        (0..n).rev().find(|&i| !is_zone(i) && hit(i)).or_else(|| (0..n).rev().find(|&i| is_zone(i) && hit(i)))
     }
 
     fn resize_handle(&self, painter: &egui::Painter, origin: Pos2) -> Option<(usize, Rect)> {
@@ -1522,7 +1553,7 @@ impl Pizarra {
         self.canvas_rect = rect;
         let origin = rect.min;
         let pointer = response.hover_pos().or(response.interact_pointer_pos());
-        let typing = self.editing_text.is_some();
+        let typing = self.editing_text.is_some() || self.nodes.editing.is_some();
         self.canvas_hovered = response.hovered() || response.dragged();
 
         if response.clicked() || response.drag_started() {
@@ -1691,14 +1722,14 @@ impl Pizarra {
                 self.pen_stroke = false;
             } else if !drawing {
                 if let Some(st) = self.builder.take().and_then(InkBuilder::finish) {
-                    self.checkpoint();
-                    self.doc.items.push(Item::Stroke(st));
+                    self.push_stroke(st);
                 }
                 self.pen_stroke = false;
             }
         }
 
         self.shapes_tick(&ctx, now);
+        self.nodes_tick(&ctx);
 
         // --- Dibujo
         if self.fit_on_next_frame {
@@ -1718,7 +1749,10 @@ impl Pizarra {
 
         // Selección
         if let Some(i) = self.selected {
-            if let Some(item) = self.doc.items.get(i) {
+            if let Some(Item::Node(n)) = self.doc.items.get(i) {
+                // Las figuras tienen su propia selección: 8 tiradores y guías.
+                self.paint_node_selection(&painter, origin, n);
+            } else if let Some(item) = self.doc.items.get(i) {
                 let r = self.item_screen_rect(&painter, origin, item).expand(5.0);
                 painter.rect_stroke(r, 6.0, EStroke::new(1.5, ACCENT), egui::StrokeKind::Outside);
                 if let Some((_, h)) = self.resize_handle(&painter, origin) {
@@ -1778,6 +1812,7 @@ impl Pizarra {
 
         // Editor de texto flotante
         self.text_editor(&ctx, origin);
+        self.node_text_editor(&ctx, &painter, origin);
     }
 
     fn eraser_radius(&self) -> f32 {
@@ -1822,8 +1857,7 @@ impl Pizarra {
                     b.pen_sample(pos.x, pos.y, Some(p), s.t);
                 }
             } else if let Some(st) = self.builder.take().and_then(InkBuilder::finish) {
-                self.checkpoint();
-                self.doc.items.push(Item::Stroke(st));
+                self.push_stroke(st);
             }
         }
         self.pen_frame = frame;
@@ -1870,8 +1904,7 @@ impl Pizarra {
 
         if r.drag_stopped() || r.clicked() {
             if let Some(s) = self.builder.take().and_then(InkBuilder::finish) {
-                self.checkpoint();
-                self.doc.items.push(Item::Stroke(s));
+                self.push_stroke(s);
             }
         }
     }
@@ -1884,10 +1917,25 @@ impl Pizarra {
             if let Some(p) = r.interact_pointer_pos() {
                 let w = self.to_world(origin, p);
                 let rad = self.eraser_radius() / self.zoom;
+                let before = self.doc.items.len();
+                let touches = |s: &Stroke| s.points.iter().any(|q| (pos2(q.x, q.y) - w).length() < rad + q.w / 2.0);
+                // Las figuras se borran enteras al tocarlas (las zonas, por el
+                // borde o el título, igual que al seleccionarlas). Las notas
+                // adhesivas son para escribir encima: pasar la goma por ellas
+                // solo borra la tinta; la nota se va con un toque suelto de la
+                // goma sobre el papel limpio.
+                let over_ink = self.doc.items.iter().any(|it| matches!(it, Item::Stroke(s) if touches(s)));
+                let tap = r.clicked() && !over_ink;
                 self.doc.items.retain(|it| match it {
-                    Item::Stroke(s) => !s.points.iter().any(|q| (pos2(q.x, q.y) - w).length() < rad + q.w / 2.0),
+                    Item::Stroke(s) => !touches(s),
+                    Item::Node(n) if n.is_note() => !(tap && n.hit(w, rad)),
+                    Item::Node(n) => !n.hit(w, rad),
                     _ => true,
                 });
+                if self.doc.items.len() != before {
+                    // Con una nota se va lo escrito encima; los índices cambian.
+                    self.after_items_removed();
+                }
             }
         }
         if r.drag_stopped() || r.clicked() {
@@ -1926,6 +1974,11 @@ impl Pizarra {
     }
 
     fn input_select(&mut self, r: &egui::Response, painter: &egui::Painter, origin: Pos2) {
+        // Las figuras de diagrama tienen su propia lógica (tiradores, guías,
+        // zonas que arrastran lo de dentro…): si el gesto era suyo, ya está.
+        if self.nodes_input_select(r, painter, origin) {
+            return;
+        }
         if r.double_clicked() {
             if let Some(p) = r.interact_pointer_pos() {
                 if let Some(i) = self.hit_test(painter, origin, p) {
@@ -1940,6 +1993,7 @@ impl Pizarra {
         }
         if r.clicked() {
             self.finish_text_edit();
+            self.finish_node_edit();
             self.selected = r.interact_pointer_pos().and_then(|p| self.hit_test(painter, origin, p));
         }
         if r.drag_started_by(PointerButton::Primary) {
@@ -1975,6 +2029,8 @@ impl Pizarra {
                         im.pos[0] += d.x;
                         im.pos[1] += d.y;
                     }
+                    // Las figuras se mueven en `nodes_input_select`.
+                    Item::Node(_) => {}
                 },
                 Some(DragOp::Resize(i)) => {
                     if let Item::Image(im) = &mut self.doc.items[i] {
@@ -1987,6 +2043,10 @@ impl Pizarra {
             }
         }
         if r.drag_stopped() {
+            // Un trazo movido a mano puede haber acabado sobre otra nota.
+            if let Some(DragOp::Move(i)) = self.drag {
+                self.reattach_stroke(i);
+            }
             self.drag = None;
         }
     }
@@ -2069,11 +2129,26 @@ impl Pizarra {
         };
 
         let mut items = std::mem::take(&mut self.doc.items);
+        // Primero las zonas de los diagramas (DMZ, LAN…): son el "suelo" y van
+        // detrás de todo lo demás, estén donde estén en la lista.
+        for (i, item) in items.iter().enumerate() {
+            if let Item::Node(n) = item {
+                if n.is_zone() {
+                    self.paint_node(painter, origin, n, Some(i) == self.nodes.editing);
+                }
+            }
+        }
         for (i, item) in items.iter_mut().enumerate() {
             if Some(i) == self.editing_text {
                 continue;
             }
             match item {
+                Item::Node(n) => {
+                    if !n.is_zone() {
+                        flush(&mut mesh, &mut vertices);
+                        self.paint_node(painter, origin, n, Some(i) == self.nodes.editing);
+                    }
+                }
                 Item::Stroke(s) => {
                     // Descarte barato antes de calcular nada.
                     let b = match &s.cache.0 {
@@ -2113,7 +2188,7 @@ impl Pizarra {
 
     fn paint_item(&mut self, ctx: &egui::Context, painter: &egui::Painter, origin: Pos2, item: &Item) {
         match item {
-            Item::Stroke(_) => {} // se pintan en paint_items
+            Item::Stroke(_) | Item::Node(_) => {} // se pintan en paint_items
             Item::Text(t) => {
                 painter.text(
                     self.to_screen(origin, pos2(t.pos[0], t.pos[1])),
@@ -2525,7 +2600,10 @@ impl Pizarra {
     // ---------------------------------------------------------------- teclado y portapapeles
 
     fn handle_global_input(&mut self, ctx: &egui::Context, now: f64, view_center: Pos2, view_w: f32) {
-        let typing = self.editing_text.is_some();
+        // Escribiendo: en un texto del lienzo, en una figura o en cualquier
+        // casilla (el buscador de figuras, un nombre de proyecto…). Entonces
+        // las teclas son letras, no atajos.
+        let typing = self.editing_text.is_some() || self.nodes.editing.is_some() || ctx.egui_wants_keyboard_input();
         let events = ctx.input(|i| i.events.clone());
         for ev in &events {
             match ev {
@@ -2595,6 +2673,12 @@ impl Pizarra {
         if !cmd && pressed(Key::D) {
             self.debug = !self.debug;
         }
+        if cmd && pressed(Key::D) {
+            self.duplicate_selected_node();
+        }
+        if !cmd && pressed(Key::N) {
+            self.toggle_nodes_panel();
+        }
         if !cmd {
             for t in Tool::ALL {
                 if pressed(t.key()) {
@@ -2605,6 +2689,8 @@ impl Pizarra {
                 if let Some(i) = self.selected.take() {
                     self.checkpoint();
                     self.doc.items.remove(i);
+                    // Una nota se lleva lo que tuviera escrito encima.
+                    self.after_items_removed();
                 }
             }
             if pressed(Key::Escape) {

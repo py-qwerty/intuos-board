@@ -610,7 +610,7 @@ mod tests {
         src.background = Background { pattern: Pattern::Plain, paper: Paper::White };
         // Una raya negra gruesa en horizontal, en la primera página.
         let points = (0..20).map(|i| StrokePoint { x: 100.0 + i as f32 * 20.0, y: 300.0, w: 40.0 }).collect();
-        src.items.push(Item::Stroke(Stroke { points, color: [0, 0, 0, 255], highlighter: false, cache: Default::default() }));
+        src.items.push(Item::Stroke(Stroke { points, color: [0, 0, 0, 255], highlighter: false, cache: Default::default(), parent: None }));
         let bytes = crate::pdf::render(&src).unwrap();
 
         let doc = import(bytes.clone()).unwrap();
