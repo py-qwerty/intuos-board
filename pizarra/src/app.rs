@@ -827,20 +827,6 @@ impl Pizarra {
                     }
                     let at = |x: f32, y: f32| pos2(map.min.x + x * map.width(), map.min.y + y * map.height());
                     let font = egui::FontId::monospace(10.0);
-                    for grp in &self.touch.groups {
-                        let pts: Vec<Pos2> = grp
-                            .iter()
-                            .filter_map(|k| self.touch.debug.iter().find(|d| d.slot == *k))
-                            .map(|d| at(d.c.x, d.c.y))
-                            .collect();
-                        for w in pts.windows(2) {
-                            p.line_segment([w[0], w[1]], EStroke::new(3.0, green.gamma_multiply(0.6)));
-                        }
-                        if pts.len() > 1 {
-                            let c = pts.iter().fold(Vec2::ZERO, |a, q| a + q.to_vec2()) / pts.len() as f32;
-                            p.circle_filled(c.to_pos2(), 4.0, Color32::WHITE);
-                        }
-                    }
                     for d in &self.touch.debug {
                         let col = match d.kind {
                             Kind::Active => green,
@@ -906,10 +892,6 @@ impl Pizarra {
                     }
                     ui.label(egui::RichText::new(format!("Táctil · {}", self.touch.mode)).size(12.5).strong().color(g.fg()));
                     ui.label(mono(format!("{act} activos · {rest} quietos · {palm} palmas · {} paquetes", self.touch.packets), g.fg()));
-                    if !self.touch.groups.is_empty() {
-                        let gs: Vec<String> = self.touch.groups.iter().map(|g| g.iter().map(|k| format!("#{k}")).collect::<Vec<_>>().join("+")).collect();
-                        ui.label(mono(format!("puntos del zoom: {}", gs.join("  ·  ")), g.fg()));
-                    }
                     for d in &self.touch.debug {
                         let k = match d.kind {
                             Kind::Active => "activo",

@@ -94,10 +94,8 @@ const TAP_MAX_SECS: f32 = 0.35;
 /// Cuánto puede moverse un dedo (fracción de la tableta) en un toque.
 const TAP_MAX_MOVE: f32 = 0.03;
 /// Un dedo cuenta como activo si ha recorrido al menos esta fracción de lo que
-/// recorre el que más se mueve. Medido: la yema de la mano apoyada recorre un
-/// 2-12 %; los dedos de un zoom, 50-100 %. Con 20 % un pulgar que hace de
-/// ancla (se mueve poco) sigue contando.
-const ACTIVE_RATIO: f32 = 0.2;
+/// recorre el que más se mueve (la yema que descansa apenas se mueve).
+const ACTIVE_RATIO: f32 = 0.4;
 
 /// Cómo se ha clasificado un contacto (para el modo debug).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -168,8 +166,6 @@ pub struct TouchPad {
     pub multi_enabled: bool,
     /// Contactos marcados como palma (hasta que se levantan).
     palms: std::collections::BTreeSet<u8>,
-    /// Última vez que hubo una palma apoyada.
-    last_palm: Option<Instant>,
     /// Paquetes seguidos en que cada contacto ha medido "grande".
     big_streak: BTreeMap<u8, u8>,
     pub palm: PalmFilter,
@@ -185,8 +181,6 @@ pub struct TouchPad {
     pub packets: u64,
     /// Último byte de botones de la tableta (mensaje id 0x80; bit n = botón n).
     pub buttons: u8,
-    /// Grupos de dedos activos (cada grupo cuenta como un punto).
-    pub groups: Vec<Vec<u8>>,
     /// Modo actual: "mover/zoom", "gesto 3-4 dedos" o "—".
     pub mode: &'static str,
     /// Paso de deslizar (fracción de la tableta).
@@ -204,8 +198,7 @@ impl TouchPad {
         let st = status.clone();
         thread::spawn(move || reader_loop(tx, st, ctx));
         Self { rx, status, prev: BTreeMap::new(), session: Session::default(), tracks: BTreeMap::new(), tap_slots: Default::default(), tap_broken: false, multi_enabled: false, palms: Default::default(),
-            big_streak: BTreeMap::new(),
-            last_palm: None, palm: PalmFilter::default(), palm_count: 0, last_active: Vec::new(), debug: Vec::new(), unknown: Default::default(), packets: 0, buttons: 0, groups: Vec::new(), mode: "—", swipe_step: 0.12, last_raw: Vec::new(), fingers: 0, sensitivity: 2400.0 }
+            big_streak: BTreeMap::new(), palm: PalmFilter::default(), palm_count: 0, last_active: Vec::new(), debug: Vec::new(), unknown: Default::default(), packets: 0, buttons: 0, mode: "—", swipe_step: 0.12, last_raw: Vec::new(), fingers: 0, sensitivity: 2400.0 }
     }
 
     pub fn status(&self) -> u8 {
@@ -235,9 +228,6 @@ impl TouchPad {
             }
             let all = frame.contacts;
             let now = self.reject_palms(all.clone());
-            if self.palm_count > 0 {
-                self.last_palm = Some(frame.t);
-            }
             self.fingers = now.len();
             self.last_active = now.keys().copied().collect();
             self.step(&now, &all, frame.t, ignore, &mut g);
@@ -325,7 +315,6 @@ impl TouchPad {
         }
         if now.is_empty() {
             self.session = Session::default();
-            self.groups.clear();
             return;
         }
         if ignore {
@@ -339,12 +328,9 @@ impl TouchPad {
         }
         common.sort_by(|a, b| b.1.total_cmp(&a.1));
         let maxp = common[0].1;
-        // Los dedos quietos solo se ignoran con la mano apoyada (hay o acaba de
-        // haber una palma): así un pulgar quieto que hace de ancla sí cuenta.
-        let hand_resting = self.last_palm.is_some_and(|lp| t.duration_since(lp).as_secs_f32() < 0.5);
         let active: Vec<u8> = common
             .iter()
-            .filter(|(_, p)| !hand_resting || maxp < 0.02 || *p >= ACTIVE_RATIO * maxp)
+            .filter(|(_, p)| maxp < 0.02 || *p >= ACTIVE_RATIO * maxp)
             .map(|(k, _)| *k)
             .collect();
         self.last_active = active.clone();
@@ -366,33 +352,15 @@ impl TouchPad {
         if active.len() == 1 || common.len() == 1 {
             g.pan += delta(common[0].0) * self.sensitivity;
         } else {
-            // Con 3 o más dedos se forman siempre 2 puntos: los dedos que van
-            // juntos cuentan como uno (p. ej. índice + corazón contra el pulgar).
-            // Los grupos se deciden cuando cambia el conjunto de dedos activos
-            // y se mantienen durante el gesto.
-            let mut key = active.clone();
-            key.sort_unstable();
-            let known: Vec<u8> = {
-                let mut v: Vec<u8> = self.groups.iter().flatten().copied().collect();
-                v.sort_unstable();
-                v
-            };
-            if known != key {
-                self.groups = two_groups(&key, now);
-            }
+            // 2, 3 o más dedos activos: el centro mueve el lienzo y la
+            // separación media respecto al centro hace el zoom.
+            let n = active.len() as f32;
             let pt = |c: &Contact| egui::vec2(c.x, c.y / TOUCH_ASPECT);
-            let center = |m: &[u8], set: &BTreeMap<u8, Contact>| m.iter().fold(egui::Vec2::ZERO, |a, k| a + pt(&set[k])) / m.len() as f32;
-            let p0: Vec<egui::Vec2> = self.groups.iter().map(|m| center(m, &self.prev)).collect();
-            let p1: Vec<egui::Vec2> = self.groups.iter().map(|m| center(m, now)).collect();
-            let n = p0.len() as f32;
-            let c0 = p0.iter().fold(egui::Vec2::ZERO, |a, v| a + *v) / n;
-            let c1 = p1.iter().fold(egui::Vec2::ZERO, |a, v| a + *v) / n;
+            let c0 = active.iter().fold(egui::Vec2::ZERO, |a, k| a + pt(&self.prev[k])) / n;
+            let c1 = active.iter().fold(egui::Vec2::ZERO, |a, k| a + pt(&now[k])) / n;
             g.pan += (c1 - c0) * self.sensitivity;
-            if p0.len() < 2 {
-                return; // todos los dedos juntos: solo mover
-            }
-            let s0 = p0.iter().map(|v| (*v - c0).length()).sum::<f32>() / n;
-            let s1 = p1.iter().map(|v| (*v - c1).length()).sum::<f32>() / n;
+            let s0 = active.iter().map(|k| (pt(&self.prev[k]) - c0).length()).sum::<f32>() / n;
+            let s1 = active.iter().map(|k| (pt(&now[k]) - c1).length()).sum::<f32>() / n;
             if s0 > 0.01 && s1 > 0.01 {
                 let ratio = s1 / s0;
                 // Ignorar microvariaciones para que desplazar no haga zoom.
@@ -491,34 +459,6 @@ fn is_unknown(data: &[u8]) -> bool {
         let o = 2 + 8 * i;
         data.get(o).is_some_and(|&id| !(2..=17).contains(&id) && id != 0x81 && id != 0x80)
     })
-}
-
-/// Reparte los dedos en 2 grupos: los dos dedos más separados son las semillas
-/// y cada dedo va con la más cercana. Con 1 o 2 dedos, cada uno es su grupo.
-fn two_groups(keys: &[u8], set: &BTreeMap<u8, Contact>) -> Vec<Vec<u8>> {
-    if keys.len() <= 2 {
-        return keys.iter().map(|k| vec![*k]).collect();
-    }
-    let mut seeds = (keys[0], keys[1]);
-    let mut best = -1.0;
-    for (i, a) in keys.iter().enumerate() {
-        for b in &keys[i + 1..] {
-            let d = dist(set[a], set[b]);
-            if d > best {
-                best = d;
-                seeds = (*a, *b);
-            }
-        }
-    }
-    let (mut ga, mut gb) = (Vec::new(), Vec::new());
-    for k in keys {
-        if dist(set[k], set[&seeds.0]) <= dist(set[k], set[&seeds.1]) {
-            ga.push(*k);
-        } else {
-            gb.push(*k);
-        }
-    }
-    vec![ga, gb]
 }
 
 /// Distancia física (corrigiendo que Y es más corto que X).
@@ -643,7 +583,6 @@ mod tests {
             multi_enabled: true,
             palms: Default::default(),
             big_streak: BTreeMap::new(),
-            last_palm: None,
             palm: PalmFilter { side: PalmSide::Off, ..Default::default() },
             palm_count: 0,
             last_active: Vec::new(),
@@ -651,7 +590,6 @@ mod tests {
             unknown: Default::default(),
             packets: 0,
             buttons: 0,
-            groups: Vec::new(),
             mode: "—",
             swipe_step: 0.12,
             last_raw: Vec::new(),
@@ -688,23 +626,6 @@ mod tests {
         tx.send(frame(&[(0.3, 0.5), (0.5, 0.5)], t)).unwrap();
         tx.send(frame(&[], t + Duration::from_millis(100))).unwrap();
         assert!(p.poll(true).events.is_empty());
-    }
-
-    #[test]
-    fn close_fingers_count_as_one_point() {
-        // Como en la captura: dos dedos juntos (#0, #1) contra el pulgar (#2).
-        // Al juntar el pulgar con la pareja, el zoom es el mismo que con 2 dedos.
-        let (mut p, tx) = pad();
-        p.multi_enabled = false;
-        let t = Instant::now();
-        for i in 0..=10 {
-            let k = i as f32 * 0.02;
-            let pts = [(0.58 - k, 0.31 + k), (0.72 - k, 0.35 + k), (0.36, 0.82)];
-            tx.send(frame(&pts, t + Duration::from_millis(i * 8))).unwrap();
-        }
-        let g = p.poll(false);
-        assert_eq!(p.groups.len(), 2, "{:?}", p.groups);
-        assert!(g.zoom < 0.75, "zoom = {}", g.zoom);
     }
 
     #[test]
@@ -755,9 +676,7 @@ mod tests {
         let t = Instant::now();
         let mut ms = 0u64;
         let mut send = |pts: &[(u8, f32, f32)], ms: u64| {
-            // Con la mano apoyada siempre hay también una palma (7×9), como en la captura.
-            let mut contacts: BTreeMap<u8, Contact> = pts.iter().map(|&(k, x, y)| (k, Contact { x, y, w: 4, h: 4 })).collect();
-            contacts.insert(9, Contact { x: 0.95, y: 0.9, w: 7, h: 9 });
+            let contacts = pts.iter().map(|&(k, x, y)| (k, Contact { x, y, w: 4, h: 4 })).collect();
             tx.send(TouchFrame { contacts, raw: Vec::new(), t: t + Duration::from_millis(ms) }).unwrap();
         };
         for i in 0..=15 {
@@ -801,7 +720,6 @@ mod tests {
             let mut c = BTreeMap::new();
             c.insert(0, Contact { x: 0.3 + i as f32 * 0.02, y: 0.5, w: 4, h: 4 });
             c.insert(1, Contact { x: 0.85, y: 0.25, w: 4, h: 4 });
-            c.insert(9, Contact { x: 0.95, y: 0.9, w: 7, h: 9 }); // palma
             tx.send(TouchFrame { contacts: c, raw: Vec::new(), t: t + Duration::from_millis(i * 8) }).unwrap();
         }
         let g = p.poll(false);
@@ -871,7 +789,6 @@ mod replay {
             multi_enabled: false,
             palms: Default::default(),
             big_streak: BTreeMap::new(),
-            last_palm: None,
             palm: PalmFilter::default(),
             palm_count: 0,
             last_active: Vec::new(),
@@ -879,7 +796,6 @@ mod replay {
             unknown: Default::default(),
             packets: 0,
             buttons: 0,
-            groups: Vec::new(),
             mode: "—",
             swipe_step: 0.12,
             last_raw: Vec::new(),
