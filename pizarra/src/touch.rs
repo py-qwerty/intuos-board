@@ -3,12 +3,11 @@
 //! Un hilo abre la interfaz táctil (interfaz USB 1) con hidapi, descodifica los
 //! dedos y los manda a la interfaz. Si la tableta se desconecta, reintenta.
 //!
-//! Formato supuesto (documentado por linuxwacom para la familia Bamboo/Intuos
-//! de 3ª generación, aún sin verificar con capturas propias):
+//! Formato (de linuxwacom; verificado con un dedo en capturas propias):
 //!   byte 0 = report id 0x02, byte 1 & 0x07 = nº de mensajes de 8 bytes
 //!   cada mensaje: [id][estado][x_hi][y_hi][x_lo<<4 | y_lo][…]
 //!     id 2..=17 → dedo (slot = id-2), estado & 0x80 → tocando
-//!     id 128    → botones de la tableta
+//!     id 0x81   → mensaje de estado/botones (aún en estudio)
 
 use eframe::egui;
 use std::collections::BTreeMap;
@@ -67,7 +66,7 @@ impl TouchPad {
         let status = Arc::new(AtomicU8::new(STATUS_SEARCHING));
         let st = status.clone();
         thread::spawn(move || reader_loop(tx, st, ctx));
-        Self { rx, status, prev: BTreeMap::new(), last_raw: Vec::new(), fingers: 0, sensitivity: 1800.0 }
+        Self { rx, status, prev: BTreeMap::new(), last_raw: Vec::new(), fingers: 0, sensitivity: 2400.0 }
     }
 
     pub fn status(&self) -> u8 {
@@ -75,15 +74,25 @@ impl TouchPad {
     }
 
     /// Procesa los paquetes pendientes y devuelve el gesto acumulado.
-    pub fn poll(&mut self) -> Gesture {
+    /// Un dedo: mover el lienzo. Dos dedos: mover y pellizcar para el zoom.
+    /// Con `ignore` (lápiz cerca) se descartan los dedos: rechazo de palma.
+    pub fn poll(&mut self, ignore: bool) -> Gesture {
         let mut g = Gesture { zoom: 1.0, ..Default::default() };
         while let Ok(frame) = self.rx.try_recv() {
-            self.last_raw = frame.raw;
+            if !frame.raw.is_empty() {
+                self.last_raw = frame.raw;
+            }
             let now = frame.contacts;
             self.fingers = now.len();
-            // Dos (o más) dedos que ya estaban: desplazar y pellizcar.
+            if ignore {
+                self.prev = now;
+                continue;
+            }
             let common: Vec<u8> = now.keys().filter(|k| self.prev.contains_key(k)).copied().take(2).collect();
-            if now.len() >= 2 && common.len() == 2 {
+            if now.len() == 1 && common.len() == 1 {
+                let (a0, a1) = (self.prev[&common[0]], now[&common[0]]);
+                g.pan += egui::vec2(a1.x - a0.x, a1.y - a0.y) * self.sensitivity;
+            } else if now.len() >= 2 && common.len() == 2 {
                 let (a0, b0) = (self.prev[&common[0]], self.prev[&common[1]]);
                 let (a1, b1) = (now[&common[0]], now[&common[1]]);
                 let c0 = ((a0.x + b0.x) / 2.0, (a0.y + b0.y) / 2.0);

@@ -4,6 +4,7 @@ use crate::background::{self, Background, Paper, Pattern};
 use crate::ink::{self, InkBuilder, InkSettings, Transform};
 use crate::model::*;
 use crate::theme::{self, ACCENT, Glass, Icon};
+use crate::pen::{self, PenReader, PenSample};
 use crate::touch::{self, TouchPad};
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, Event, FontId, Key, PointerButton, Pos2, Rect, Sense,
@@ -116,6 +117,13 @@ pub struct Pizarra {
 
     popup: Popup,
     touch: TouchPad,
+    pen: PenReader,
+    /// Lecturas del lápiz de este frame, ya en coordenadas de la ventana.
+    pen_frame: Vec<(Pos2, PenSample)>,
+    pen_prev: Option<PenSample>,
+    pen_pos: Option<Pos2>,
+    pen_down: bool,
+    pen_pan_last: Option<Pos2>,
     show_touch_debug: bool,
 
     textures: HashMap<u64, TextureHandle>,
@@ -149,6 +157,12 @@ impl Pizarra {
             drag: None,
             popup: Popup::None,
             touch: TouchPad::start(cc.egui_ctx.clone()),
+            pen: PenReader::start(cc.egui_ctx.clone()),
+            pen_frame: Vec::new(),
+            pen_prev: None,
+            pen_pos: None,
+            pen_down: false,
+            pen_pan_last: None,
             show_touch_debug: false,
             textures: HashMap::new(),
             file: None,
@@ -488,11 +502,22 @@ impl Pizarra {
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("status")));
         let screen = ctx.content_rect();
         let mut y = screen.max.y - 46.0;
-        let (txt, dot) = match self.touch.status() {
-            touch::STATUS_RECEIVING if self.touch.fingers > 0 => (format!("Táctil · {} dedo(s)", self.touch.fingers), Color32::from_rgb(48, 209, 88)),
-            touch::STATUS_RECEIVING | touch::STATUS_CONNECTED => ("Táctil de la tableta listo".to_owned(), Color32::from_rgb(48, 209, 88)),
-            _ => ("Tableta no conectada".to_owned(), Color32::from_gray(150)),
+        let green = Color32::from_rgb(48, 209, 88);
+        let pen_txt = match (self.pen.status(), self.pen.last) {
+            (pen::STATUS_RECEIVING, Some(p)) if p.in_range => {
+                let tool = if p.eraser { "goma" } else { "lápiz" };
+                format!("{tool} · presión {:>3.0} %", p.pressure * 100.0)
+            }
+            (pen::STATUS_RECEIVING | pen::STATUS_CONNECTED, _) => "Lápiz listo".to_owned(),
+            _ => "Lápiz sin conectar".to_owned(),
         };
+        let touch_txt = match self.touch.status() {
+            touch::STATUS_RECEIVING if self.touch.fingers > 0 => format!("táctil · {} dedo(s)", self.touch.fingers),
+            touch::STATUS_RECEIVING | touch::STATUS_CONNECTED => "táctil listo".to_owned(),
+            _ => "táctil sin conectar".to_owned(),
+        };
+        let ok = self.pen.status() != pen::STATUS_SEARCHING;
+        let (txt, dot) = (format!("{pen_txt}  ·  {touch_txt}"), if ok { green } else { Color32::from_gray(150) });
         theme::chip(&painter, pos2(screen.min.x + 14.0, y), &txt, g, Some(dot));
         if self.show_touch_debug {
             let raw: String = self.touch.last_raw.iter().take(24).map(|b| format!("{b:02x} ")).collect();
@@ -568,6 +593,14 @@ impl Pizarra {
                     );
                     ui.add(egui::Slider::new(&mut self.ink.min_width, 0.05..=1.0).text("grosor mínimo"));
                     ui.add(egui::Slider::new(&mut self.ink.max_width, 1.0..=2.5).text("grosor máximo"));
+
+                    section(ui, "Tableta");
+                    ui.checkbox(&mut self.ink.map_to_window, "La tableta = la ventana (si no, toda la pantalla)");
+                    ui.checkbox(&mut self.ink.keep_aspect, "Mantener proporción (círculos redondos)");
+                    ui.add(egui::Slider::new(&mut self.ink.pressure_threshold, 0.0..=0.3).text("umbral de presión"))
+                        .on_hover_text("Presión mínima para que cuente; súbelo si al rozar ya pinta.");
+                    ui.add(egui::Slider::new(&mut self.ink.touch_sensitivity, 500.0..=8000.0).logarithmic(true).text("velocidad del táctil"));
+                    ui.checkbox(&mut self.ink.palm_rejection, "Ignorar el táctil con el lápiz cerca");
 
                     section(ui, "Latencia y calidad");
                     ui.checkbox(&mut self.ink.prediction, "Predicción (dibuja por delante del lápiz)");
@@ -681,7 +714,7 @@ impl Pizarra {
                     ui.add_space(4.0);
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui.label(egui::RichText::new("Táctil de la tableta").size(12.0).color(g.dim()));
-                    ui.add(egui::Slider::new(&mut self.touch.sensitivity, 400.0..=5000.0).logarithmic(true).show_value(false).text("sensibilidad"));
+                    ui.add(egui::Slider::new(&mut self.ink.touch_sensitivity, 500.0..=8000.0).logarithmic(true).show_value(false).text("sensibilidad"));
                     ui.checkbox(&mut self.show_touch_debug, "Ver paquetes táctiles");
                 });
             });
@@ -819,7 +852,9 @@ impl Pizarra {
         }
 
         // --- Táctil de la tableta: los mismos gestos
-        let g = self.touch.poll();
+        self.touch.sensitivity = self.ink.touch_sensitivity;
+        let pen_near = self.ink.palm_rejection && self.pen.in_range();
+        let g = self.touch.poll(pen_near);
         if g.pan != Vec2::ZERO {
             self.offset += g.pan;
         }
@@ -844,8 +879,10 @@ impl Pizarra {
         }
 
         // --- Herramientas
+        let pen_active = !self.pen_frame.is_empty() || self.pen.in_range();
         if !panning {
-            match self.tool {
+            match self.effective_tool() {
+                Tool::Pen | Tool::Highlighter if pen_active => self.pen_draw(response.hovered(), origin),
                 Tool::Pen | Tool::Highlighter => self.input_draw(&ctx, &response, origin, now),
                 Tool::Eraser => self.input_erase(&response, origin),
                 Tool::Text => self.input_text(&response, &painter, origin),
@@ -882,6 +919,18 @@ impl Pizarra {
             }
         }
 
+        // Cursor del lápiz (el del sistema no se mueve en modo Wacom)
+        if let Some(p) = self.pen_pos {
+            let r = match self.effective_tool() {
+                Tool::Eraser => self.eraser_radius(),
+                Tool::Highlighter => self.width * 2.5,
+                _ => (self.width / 2.0).max(2.5),
+            };
+            let ring = if self.glass().dark { Color32::from_white_alpha(170) } else { Color32::from_black_alpha(140) };
+            painter.circle_stroke(p, r + 1.5, EStroke::new(1.0, ring));
+            painter.circle_filled(p, 1.5, if self.pen_down { ACCENT } else { ring });
+        }
+
         // Pista inicial
         if self.doc.items.is_empty() && self.builder.is_none() {
             let c = self.glass().dim();
@@ -901,6 +950,50 @@ impl Pizarra {
 
     fn eraser_radius(&self) -> f32 {
         (self.width * 2.5).max(8.0)
+    }
+
+    /// Herramienta activa teniendo en cuenta el lápiz: la goma del lápiz o
+    /// su botón 2 borran sin cambiar de herramienta.
+    fn effective_tool(&self) -> Tool {
+        match self.pen.last {
+            Some(p) if p.in_range && (p.eraser || p.button2) => Tool::Eraser,
+            _ => self.tool,
+        }
+    }
+
+    /// Dibujo con el lápiz en modo Wacom: presión real (1024 niveles) y la
+    /// hora exacta de cada paquete, directamente al motor de tinta.
+    fn pen_draw(&mut self, hovered: bool, origin: Pos2) {
+        let view = origin.to_vec2() + self.offset;
+        let th = self.ink.pressure_threshold.clamp(0.0, 0.5);
+        let frame = std::mem::take(&mut self.pen_frame);
+        for (pos, s) in &frame {
+            let drawing = s.tip && !(s.eraser || s.button1 || s.button2);
+            if drawing {
+                if self.builder.is_none() {
+                    if !hovered {
+                        continue; // empezó encima de un panel
+                    }
+                    let hl = self.tool == Tool::Highlighter;
+                    let width = if hl { self.width * 5.0 } else { self.width };
+                    let mut color = self.color;
+                    if hl {
+                        color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 90);
+                    }
+                    self.popup = Popup::None;
+                    self.builder = Some(InkBuilder::new(&self.ink, color, hl, width, view, self.zoom));
+                }
+                if let Some(b) = &mut self.builder {
+                    let p = ((s.pressure - th) / (1.0 - th)).clamp(0.0, 1.0);
+                    b.set_view(view, self.zoom);
+                    b.pen_sample(pos.x, pos.y, Some(p), s.t);
+                }
+            } else if let Some(st) = self.builder.take().and_then(InkBuilder::finish) {
+                self.checkpoint();
+                self.doc.items.push(Item::Stroke(st));
+            }
+        }
+        self.pen_frame = frame;
     }
 
     fn input_draw(&mut self, ctx: &egui::Context, r: &egui::Response, origin: Pos2, now: f64) {
@@ -1311,6 +1404,60 @@ fn tile(ui: &mut egui::Ui, bg: Background, name: &str, selected: bool, g: Glass)
 }
 
 impl eframe::App for Pizarra {
+    /// Mete las lecturas del lápiz en la entrada de egui como si fueran un
+    /// ratón: así funcionan también los botones, el texto y "Mover".
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.pen_frame.clear();
+        let samples = self.pen.drain();
+        if samples.is_empty() {
+            return;
+        }
+        let content = ctx.content_rect();
+        let target = if self.ink.map_to_window {
+            content
+        } else {
+            let (inner, monitor) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().monitor_size));
+            match (inner, monitor) {
+                // Pantalla completa, expresada en coordenadas de la ventana.
+                (Some(inner), Some(m)) => Rect::from_min_size(pos2(-inner.min.x, -inner.min.y), m),
+                _ => content,
+            }
+        };
+        let modifiers = ctx.input(|i| i.modifiers);
+        for s in samples {
+            let pos = pen::map_to(target, self.ink.keep_aspect, s.x, s.y);
+            let was_in_range = self.pen_prev.is_some_and(|p| p.in_range);
+            if s.in_range {
+                // Botón 1 del lápiz: mover el lienzo.
+                if s.button1 {
+                    if let Some(lp) = self.pen_pan_last {
+                        self.offset += pos - lp;
+                    }
+                    self.pen_pan_last = Some(pos);
+                } else {
+                    self.pen_pan_last = None;
+                }
+                raw.events.push(Event::PointerMoved(pos));
+                let down = s.tip && !s.button1;
+                if down != self.pen_down {
+                    raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: down, modifiers });
+                    self.pen_down = down;
+                }
+                self.pen_pos = Some(pos);
+            } else if was_in_range {
+                if self.pen_down {
+                    raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers });
+                    self.pen_down = false;
+                }
+                raw.events.push(Event::PointerGone);
+                self.pen_pan_last = None;
+                self.pen_pos = None;
+            }
+            self.pen_frame.push((pos, s));
+            self.pen_prev = Some(s);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);

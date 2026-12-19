@@ -52,6 +52,18 @@ pub struct InkSettings {
     pub low_latency: bool,
     /// Muestra tiempos de dibujo en pantalla.
     pub show_perf: bool,
+
+    // --- Tableta
+    /// La tableta entera = la ventana (si no, = la pantalla completa).
+    pub map_to_window: bool,
+    /// Recorta la tableta para que un círculo salga redondo.
+    pub keep_aspect: bool,
+    /// Presión mínima que cuenta (0..0,3): evita trazos al rozar.
+    pub pressure_threshold: f32,
+    /// Píxeles por recorrido completo del táctil.
+    pub touch_sensitivity: f32,
+    /// Ignorar el táctil mientras el lápiz está cerca (la palma).
+    pub palm_rejection: bool,
 }
 
 impl Default for InkSettings {
@@ -70,6 +82,11 @@ impl Default for InkSettings {
             curve_spacing: 1.5,
             low_latency: false,
             show_perf: false,
+            map_to_window: true,
+            keep_aspect: true,
+            pressure_threshold: 0.02,
+            touch_sensitivity: 2400.0,
+            palm_rejection: true,
         }
     }
 }

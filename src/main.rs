@@ -34,6 +34,23 @@ fn main() {
                 );
             }
         }
+        Some("getmode") | Some("mode") => {
+            // Lee (y opcionalmente cambia) el modo de la interfaz del lápiz.
+            let Some(info) = interfaces.iter().find(|d| d.interface_number() == 0) else { return };
+            let dev = info.open_device(&api).expect("no se pudo abrir el lápiz");
+            if let Some(v) = args.get(1).and_then(|v| v.parse::<u8>().ok()) {
+                match dev.send_feature_report(&[0x02, v]) {
+                    Ok(()) => println!("modo enviado: {v}"),
+                    Err(e) => println!("error al cambiar de modo: {e}"),
+                }
+            }
+            let mut buf = [0u8; 64];
+            buf[0] = 0x02;
+            match dev.get_feature_report(&mut buf) {
+                Ok(n) => println!("feature report 2 ({n} bytes): {}", hex(&buf[..n])),
+                Err(e) => println!("no se pudo leer el modo: {e}"),
+            }
+        }
         Some("serve") => {
             let port = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(7878);
             let (tx, rx) = mpsc::channel::<Packet>();

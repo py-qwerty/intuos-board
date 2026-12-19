@@ -178,6 +178,14 @@ function statusIndex() { return +$("layout").value; }
 
 // Qué campo es cada byte según el formato supuesto (solo lápiz).
 function fieldOf(iface, d, i) {
+  if (iface === 1) {
+    // Táctil: [02][nº mensajes] y mensajes de 8 bytes [id][estado][x][y][xy][ancho][alto][0]
+    if (i === 0) return "id";
+    if (i === 1) return "status";
+    const k = (i - 2) % 8, m = Math.floor((i - 2) / 8);
+    if (m >= (d[1] & 7)) return "rest";
+    return ["id", "status", "x", "y", "p", "rest", "rest", "rest"][k];
+  }
   if (iface !== 0) return "raw";
   const s = statusIndex();
   if (s === 1 && i === 0) return "id";

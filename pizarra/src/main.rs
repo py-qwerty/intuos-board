@@ -6,6 +6,7 @@ mod app;
 mod background;
 mod ink;
 mod model;
+mod pen;
 mod theme;
 mod touch;
 
