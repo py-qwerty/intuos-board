@@ -20,10 +20,10 @@
 //! ordenador, también las reglas de Windows desde un Mac.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use eframe::egui;
 
 pub const WACOM_VID: u16 = 0x056A;
 pub const INTUOS_PT_S_PID: u16 = 0x0302;
@@ -223,18 +223,32 @@ impl Diag {
 /// (intuos-mac-driver) aún no la haya soltado del todo.
 pub const RETRY: Duration = Duration::from_millis(500);
 
-/// ¿Tiene el foco la ventana de Pizarra? Solo entonces se queda con la
-/// tableta: con el foco en otra app la suelta, para que el controlador la
-/// recupere y la tableta siga funcionando como siempre en el resto del sistema.
+/// ¿Tiene el foco la ventana de Pizarra? Lo apunta la interfaz al empezar
+/// cada frame ([`set_focus`]); al ganar o perder el foco, egui siempre pinta
+/// un frame, así que el valor no se queda viejo.
 ///
-/// egui lo sabe por la ventana; se puede preguntar desde cualquier hilo.
-pub fn has_focus(ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.viewport().focused.unwrap_or(i.focused))
+/// Antes los hilos lectores se lo preguntaban a egui (`ctx.input`) antes de
+/// cada paquete. Eso bloquea el contexto de egui: si la interfaz lo tenía
+/// ocupado, la lectura siguiente se retrasaba y la hora del paquete salía
+/// desplazada (y con ella la velocidad del filtro y la predicción).
+static FOCUSED: AtomicBool = AtomicBool::new(false);
+
+/// La interfaz dice si la ventana tiene el foco (una vez por frame).
+pub fn set_focus(focused: bool) {
+    FOCUSED.store(focused, Ordering::Relaxed);
+}
+
+/// Solo con el foco se queda Pizarra con la tableta: con el foco en otra app
+/// la suelta, para que el controlador la recupere y la tableta siga
+/// funcionando como siempre en el resto del sistema. Se puede preguntar
+/// desde cualquier hilo y no bloquea nada.
+pub fn has_focus() -> bool {
+    FOCUSED.load(Ordering::Relaxed)
 }
 
 /// Espera, sin tocar la tableta, a que la ventana tenga el foco.
-pub fn wait_for_focus(ctx: &egui::Context) {
-    while !has_focus(ctx) {
+pub fn wait_for_focus() {
+    while !has_focus() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }

@@ -71,7 +71,11 @@ perfect-freehand devuelve un **polígono de contorno** alrededor de los puntos (
 
 - **Predicción:** se dibujan unos milisegundos "por delante" del lápiz, siguiendo su velocidad. No se guarda: en el siguiente frame se sustituye por los puntos reales. Es la técnica "wet ink" de Microsoft ([patente EP3201740](https://data.epo.org/publication-server/rest/v1.2/patents/EP3201740NWB1/document.xml), [compensación de retraso, US 9189147](https://image-ppubs.uspto.gov/dirsearch-public/print/downloadPdf/9189147)). También la usa el [Ink Stroke Modeler de Google](https://android.googlesource.com/platform/external/ink-stroke-modeler), que recalcula la predicción en cada nueva muestra. Según esas fuentes, el retraso típico de una tubería de tinta está entre 50 y 100 ms.
 - **Cola de frames = 1** (`desired_maximum_frame_latency`): la GPU no acumula frames por adelantado.
-- **Modo "baja latencia" opcional:** quita la sincronía vertical (`AutoNoVsync`). Ahorra hasta un frame de espera a cambio de gastar más batería; se aplica al reiniciar.
+- **Modo "baja latencia" (activado por defecto):** quita la sincronía vertical (`AutoNoVsync`). Con vsync, eframe lee el lápiz al **empezar** el frame y después se queda esperando a la pantalla (`get_current_texture`). Por eso el trazo sale hasta un frame (~16 ms) más tarde que el cursor del sistema, que macOS mueve como capa de hardware. Sin vsync, cada paquete del lápiz pide su frame desde el hilo lector y se pinta en cuanto llega. Se aplica al reiniciar.
+- **Sin repintado en bucle:** sin vsync nada frena los frames. Las animaciones y relojes (forma automática, inercia…) piden el siguiente con una pausa mínima (`TICK`, 7 ms) en vez de `request_repaint()`. Así el gasto queda en ~133 frames/s mientras se dibuja, que es el ritmo del lápiz.
+- **3 búferes sin vsync:** en macOS la capa Metal tiene `latencia + 1` búferes. Con 2, uno lo tiene la pantalla y el otro es el que se pinta, así que cada frame (que ya ha leído el lápiz) se quedaba esperando en `nextDrawable` igual que con vsync. Sin vsync se usan 3; con vsync se siguen usando 2.
+- **El hilo del lápiz no bloquea la interfaz:** saber si la ventana tiene el foco es una bandera atómica que la interfaz actualiza en cada frame (`tablet::set_focus`). Antes se le preguntaba a egui en cada paquete, y eso bloqueaba su contexto mientras la interfaz preparaba el frame. Por eso la hora de algunos paquetes salía desplazada.
+- **Medido y descartado:** recalcular la curva entera del trazo en curso en cada frame cuesta 0,1 ms con un trazo de 10 s (1330 puntos). No compensa hacerlo por tramos.
 
 ## 3. Mediciones
 
@@ -99,7 +103,7 @@ Se guardan en `~/Documents/Pizarra/ajustes.json`.
 | grosor mín./máx. | factores del grosor elegido | 0,35 / 1,4 |
 | predicción / adelanto | dibujo anticipado | sí / 12 ms |
 | separación de muestras | densidad de la curva (px) | 1,5 |
-| baja latencia sin vsync | quita la sincronía vertical | no |
+| baja latencia sin vsync | quita la sincronía vertical | sí |
 
 ## 5. Pendiente
 

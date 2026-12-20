@@ -4,6 +4,7 @@
 //! - Textos: los que toca (toda la caja del texto, con todas sus líneas).
 //! - Figuras: enteras al tocarlas; las notas adhesivas solo con un toque
 //!   suelto (pasar la goma por encima borra lo escrito en ellas).
+//! - Imágenes y dibujos SVG: nunca (se borran seleccionándolos y con ⌫).
 //! - Relaciones: si la goma toca la etiqueta, se borra solo la etiqueta y la
 //!   relación queda; si toca la línea, se corta la relación. En un mismo
 //!   gesto, una relación a la que se le ha quitado la etiqueta no se corta
@@ -11,7 +12,7 @@
 
 use crate::edges;
 use crate::model::{Item, Stroke};
-use eframe::egui::{pos2, vec2, Pos2, Rect};
+use eframe::egui::{pos2, Pos2, Rect};
 use std::collections::HashSet;
 
 /// Lo que ha hecho una pasada de la goma.
@@ -73,11 +74,11 @@ pub fn erase_at(items: &mut Vec<Item>, p: Pos2, rad: f32, tap: bool, spared: &mu
             Item::Node(n) if n.is_note() => !(tap && n.hit(p, rad)),
             Item::Node(n) => !n.hit(p, rad),
             Item::Edge(e) => spared.contains(&e.id) || !cut.contains(&i),
-            // Los dibujos SVG (los de «Pasar a limpio») se borran al tocarlos;
-            // las fotos y páginas importadas, no.
-            Item::Image(im) => {
-                !(crate::svg::is_svg(&im.data) && touches_rect(Rect::from_min_size(pos2(im.pos[0], im.pos[1]), vec2(im.size[0], im.size[1])), p, rad))
-            }
+            // Las imágenes (fotos, páginas y los dibujos SVG de «Pasar a
+            // limpio») no se borran con la goma: así se puede pintar y borrar
+            // encima de ellas sin perderlas. Se borran seleccionándolas (Mover
+            // o lazo) y pulsando ⌫.
+            Item::Image(_) => true,
         }
     });
     out.removed = before - items.len();
@@ -156,14 +157,18 @@ mod tests {
         assert_eq!(erase_at(&mut items, pos2(400.0, 0.0), 6.0, false, &mut HashSet::new()).removed, 1);
     }
 
+    /// Se pinta y se borra encima de una imagen o un SVG sin perderlos.
     #[test]
-    fn la_goma_borra_dibujos_svg_pero_no_fotos() {
+    fn la_goma_no_borra_imagenes_ni_svg() {
         let img = |id: u64, data: &[u8]| {
             Item::Image(crate::model::ImageItem { id, pos: [0.0, 0.0], size: [100.0, 100.0], data: std::sync::Arc::new(data.to_vec()) })
         };
-        let mut items = vec![img(1, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"), img(2, b"\x89PNG....")];
-        let out = erase_at(&mut items, pos2(50.0, 50.0), 6.0, false, &mut HashSet::new());
-        assert_eq!(out.removed, 1);
-        assert!(matches!(&items[..], [Item::Image(im)] if im.id == 2));
+        let trazo = Item::Stroke(Stroke { points: vec![crate::model::StrokePoint { x: 50.0, y: 50.0, w: 2.0 }], color: [0; 4], highlighter: false, cache: Default::default(), parent: None });
+        let mut items = vec![img(1, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"), img(2, b"\x89PNG...."), trazo];
+        for tap in [false, true] {
+            erase_at(&mut items, pos2(50.0, 50.0), 6.0, tap, &mut HashSet::new());
+        }
+        // Se va el trazo pintado encima; las dos imágenes se quedan.
+        assert!(matches!(&items[..], [Item::Image(a), Item::Image(b)] if a.id == 1 && b.id == 2));
     }
 }

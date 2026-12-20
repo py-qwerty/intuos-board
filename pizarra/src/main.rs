@@ -48,8 +48,15 @@ fn main() -> eframe::Result {
                 } else {
                     eframe::wgpu::PresentMode::AutoVsync
                 },
-                // Solo un frame en cola: menos retraso entre el lápiz y la pantalla.
-                desired_maximum_frame_latency: Some(1),
+                // En macOS esto da `latencia + 1` búferes en la capa Metal.
+                // - Con vsync, 1 (2 búferes): no se acumulan frames por delante.
+                // - Sin vsync, 2 (3 búferes): con solo 2, uno lo tiene la
+                //   pantalla y el otro es el que se pinta, así que cada frame
+                //   (que ya leyó el lápiz) se quedaba esperando en
+                //   `nextDrawable` a la pantalla, igual que con vsync. Con 3
+                //   siempre hay uno libre: el frame se pinta en cuanto llega el
+                //   paquete y la pantalla coge el más reciente.
+                desired_maximum_frame_latency: Some(if low_latency { 2 } else { 1 }),
             },
             ..Default::default()
         },

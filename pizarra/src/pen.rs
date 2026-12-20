@@ -92,14 +92,14 @@ impl PenReader {
             loop {
                 st.store(STATUS_SEARCHING, Ordering::Relaxed);
                 // Sin foco no se toca la tableta (la usa el controlador).
-                tablet::wait_for_focus(&ctx);
+                tablet::wait_for_focus();
                 // `open` ya pide el modo Wacom (coordenadas absolutas y presión).
                 if let Some(mut port) = tablet::open(Role::Pen, &dg) {
                     st.store(STATUS_CONNECTED, Ordering::Relaxed);
                     ctx.request_repaint();
                     let mut buf = [0u8; 64];
                     loop {
-                        if !tablet::has_focus(&ctx) {
+                        if !tablet::has_focus() {
                             // Se ha ido el foco: el lápiz «se aleja» (por si
                             // había un trazo a medias) y se suelta la tableta.
                             let t = epoch.elapsed().as_secs_f64();
@@ -128,7 +128,7 @@ impl PenReader {
                     }
                 }
                 ctx.request_repaint();
-                if tablet::has_focus(&ctx) {
+                if tablet::has_focus() {
                     thread::sleep(tablet::RETRY);
                 }
             }

@@ -161,6 +161,23 @@ const LOCK_PAN: f32 = 0.02;
 /// cual el gesto se decide como «zoom».
 const LOCK_ZOOM: f32 = 0.08;
 
+/// Cuánto manda el lápiz sobre el táctil en este momento (rechazo de palma).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PenGuard {
+    /// El lápiz no está cerca: el táctil funciona normal.
+    #[default]
+    Off,
+    /// El lápiz está cerca de la tableta, sin tocar (por ejemplo, la mano que
+    /// lo sostiene mientras la otra mueve el lienzo). Mueven el lienzo los
+    /// dedos que se apoyan de nuevo, si son dos o más. Lo apoyado mientras se
+    /// escribía (la palma) no cuenta, y un solo contacto (un nudillo)
+    /// tampoco.
+    Hover,
+    /// La punta está apoyada (o se acaba de levantar): no se mueve nada, y
+    /// lo que esté tocando ahora queda descartado hasta que se levante.
+    Writing,
+}
+
 /// Lo que la interfaz debe hacer con el lienzo.
 #[derive(Default)]
 pub struct Gesture {
@@ -190,6 +207,9 @@ pub struct TouchPad {
     pub multi_enabled: bool,
     /// Contactos marcados como palma (hasta que se levantan).
     palms: std::collections::BTreeSet<u8>,
+    /// Contactos que ya estaban apoyados mientras la punta del lápiz tocaba
+    /// (la mano que escribe): no cuentan hasta que se levantan.
+    from_writing: std::collections::BTreeSet<u8>,
     /// Paquetes seguidos en que cada contacto ha medido "grande".
     big_streak: BTreeMap<u8, u8>,
     pub palm: PalmFilter,
@@ -229,7 +249,7 @@ impl TouchPad {
         let diag = Arc::new(Diag::default());
         let dg = diag.clone();
         thread::spawn(move || reader_loop(tx, st, dg, ctx));
-        Self { rx, status, diag, prev: BTreeMap::new(), session: Session::default(), tracks: BTreeMap::new(), tap_slots: Default::default(), tap_broken: false, multi_enabled: false, palms: Default::default(),
+        Self { rx, status, diag, prev: BTreeMap::new(), session: Session::default(), tracks: BTreeMap::new(), tap_slots: Default::default(), tap_broken: false, multi_enabled: false, palms: Default::default(), from_writing: Default::default(),
             big_streak: BTreeMap::new(), palm: PalmFilter::default(), palm_count: 0, last_active: Vec::new(), debug: Vec::new(), unknown: Default::default(), packets: 0, buttons: 0, mode: "—", swipe_step: 0.12, last_raw: Vec::new(), capture: None, fingers: 0, sensitivity: 2400.0, separate_pan_zoom: true }
     }
 
@@ -253,8 +273,10 @@ impl TouchPad {
     /// la mano que descansa). Por eso el movimiento lo mandan los dedos que más
     /// se desplazan: 1 activo = mover, 2 activos = mover y zoom; los quietos se
     /// ignoran. Un toque cuenta solo los dedos que se apoyan y levantan rápido.
-    /// Con `ignore` (lápiz cerca) se descarta todo: rechazo de palma.
-    pub fn poll(&mut self, ignore: bool) -> Gesture {
+    /// Rechazo de palma: ver [`PenGuard`].
+    pub fn poll(&mut self, guard: PenGuard) -> Gesture {
+        let ignore = guard == PenGuard::Writing;
+        let hover = guard == PenGuard::Hover;
         let mut g = Gesture { zoom: 1.0, ..Default::default() };
         while let Ok(frame) = self.rx.try_recv() {
             if !frame.raw.is_empty() {
@@ -275,14 +297,24 @@ impl TouchPad {
                 self.last_raw = frame.raw;
             }
             let all = frame.contacts;
-            let now = self.reject_palms(all.clone());
+            // Lo apoyado mientras se escribe queda fuera hasta que se levanta.
+            self.from_writing.retain(|k| all.contains_key(k));
+            if ignore {
+                self.from_writing.extend(all.keys().copied());
+            }
+            let mut now = self.reject_palms(all.clone());
+            now.retain(|k, _| !self.from_writing.contains(k));
+            // Que `step` no los tome por dedos que se levantan (serían un toque).
+            self.tracks.retain(|k, _| !self.from_writing.contains(k));
             self.fingers = now.len();
             self.last_active = now.keys().copied().collect();
-            self.step(&now, &all, frame.t, ignore, &mut g);
+            self.step(&now, &all, frame.t, ignore, hover, &mut g);
             self.mode = match self.session.multi {
+                _ if now.is_empty() && ignore && !all.is_empty() => "ignorado (lápiz sobre el papel)",
                 _ if now.is_empty() => "—",
                 Some(true) => "gesto de 3-4 dedos",
                 _ if ignore => "ignorado (lápiz sobre el papel)",
+                _ if hover && now.len() < 2 => "lápiz cerca: hacen falta dos dedos",
                 _ => "mover / zoom",
             };
             self.debug = all
@@ -290,7 +322,7 @@ impl TouchPad {
                 .map(|(k, c)| DebugContact {
                     slot: *k,
                     c: *c,
-                    kind: if self.palms.contains(k) {
+                    kind: if self.palms.contains(k) || self.from_writing.contains(k) {
                         Kind::Palm
                     } else if self.last_active.contains(k) {
                         Kind::Active
@@ -305,7 +337,7 @@ impl TouchPad {
         g
     }
 
-    fn step(&mut self, now: &BTreeMap<u8, Contact>, all: &BTreeMap<u8, Contact>, t: Instant, ignore: bool, g: &mut Gesture) {
+    fn step(&mut self, now: &BTreeMap<u8, Contact>, all: &BTreeMap<u8, Contact>, t: Instant, ignore: bool, hover: bool, g: &mut Gesture) {
         let age = |tr: &Track| t.duration_since(tr.t0).as_secs_f32();
         // Dedos levantados: ¿formaban parte de un toque?
         let lifted: Vec<u8> = self.tracks.keys().filter(|k| !now.contains_key(k)).copied().collect();
@@ -348,7 +380,9 @@ impl TouchPad {
                 }
             }
         }
-        if ignore {
+        // Con el lápiz cerca, los toques (deshacer…) tampoco cuentan: podrían
+        // ser la mano que escribe.
+        if ignore || hover {
             self.tap_slots.clear();
             self.tap_broken = true;
         }
@@ -382,6 +416,11 @@ impl TouchPad {
             .map(|(k, _)| *k)
             .collect();
         self.last_active = active.clone();
+        // Con el lápiz cerca, un solo contacto no mueve el lienzo (puede ser un
+        // nudillo de la mano que sostiene el lápiz); dos dedos o más, sí.
+        if hover && active.len() < 2 {
+            return;
+        }
         if self.session.multi.is_none() && maxp > 0.04 {
             self.session.multi = Some(self.multi_enabled && active.len() >= 4);
         }
@@ -557,7 +596,7 @@ fn reader_loop(tx: Sender<TouchFrame>, status: Arc<AtomicU8>, diag: Arc<Diag>, c
         status.store(STATUS_SEARCHING, Ordering::Relaxed);
         // Qué entrada HID es el táctil depende del sistema: lo decide `tablet.rs`.
         // Sin foco no se toca la tableta (la usa el controlador).
-        tablet::wait_for_focus(&ctx);
+        tablet::wait_for_focus();
         if let Some(mut port) = tablet::open(Role::Touch, &diag) {
             status.store(STATUS_CONNECTED, Ordering::Relaxed);
             ctx.request_repaint();
@@ -565,7 +604,7 @@ fn reader_loop(tx: Sender<TouchFrame>, status: Arc<AtomicU8>, diag: Arc<Diag>, c
             let mut buf = [0u8; 64];
             let mut last_data = Instant::now();
             loop {
-                if !tablet::has_focus(&ctx) {
+                if !tablet::has_focus() {
                     // Se ha ido el foco: se levantan los dedos y se suelta la tableta.
                     if !contacts.is_empty() {
                         let _ = tx.send(TouchFrame { contacts: BTreeMap::new(), raw: Vec::new(), t: Instant::now() });
@@ -596,7 +635,7 @@ fn reader_loop(tx: Sender<TouchFrame>, status: Arc<AtomicU8>, diag: Arc<Diag>, c
             }
         }
         ctx.request_repaint();
-        if tablet::has_focus(&ctx) {
+        if tablet::has_focus() {
             thread::sleep(tablet::RETRY);
         }
     }
@@ -675,6 +714,7 @@ mod tests {
             tap_broken: false,
             multi_enabled: true,
             palms: Default::default(),
+            from_writing: Default::default(),
             big_streak: BTreeMap::new(),
             palm: PalmFilter { side: PalmSide::Off, ..Default::default() },
             palm_count: 0,
@@ -698,6 +738,67 @@ mod tests {
         TouchFrame { contacts, raw: Vec::new(), t }
     }
 
+    /// Deslizar con dos dedos (slots 0 y 1), 20 paquetes, sin zoom.
+    fn slide(tx: &Sender<TouchFrame>, t: Instant, from: u64) {
+        for i in 0..=20 {
+            let x = 0.3 + i as f32 * 0.015;
+            tx.send(frame(&[(x, 0.45), (x + 0.02, 0.55)], t + Duration::from_millis((from + i) * 8))).unwrap();
+        }
+    }
+
+    /// Escribir rápido y deslizar con dos dedos mientras la mano aún sostiene
+    /// el lápiz cerca de la tableta: el lienzo se mueve a la primera.
+    #[test]
+    fn two_fingers_pan_while_pen_hovers() {
+        let (mut p, tx) = pad();
+        slide(&tx, Instant::now(), 0);
+        let g = p.poll(PenGuard::Hover);
+        assert!(g.pan.x > 300.0, "se mueve: {:?}", g.pan);
+    }
+
+    /// Con el lápiz cerca, un solo contacto (un nudillo) no mueve el lienzo.
+    #[test]
+    fn one_contact_does_not_pan_while_pen_hovers() {
+        let (mut p, tx) = pad();
+        let t = Instant::now();
+        for i in 0..=20 {
+            tx.send(frame(&[(0.3 + i as f32 * 0.015, 0.5)], t + Duration::from_millis(i * 8))).unwrap();
+        }
+        assert_eq!(p.poll(PenGuard::Hover).pan, egui::Vec2::ZERO);
+    }
+
+    /// Lo apoyado mientras la punta toca (la palma) no mueve nada, ni al
+    /// levantar el lápiz, hasta que se levanta. Los dedos nuevos sí.
+    #[test]
+    fn contacts_from_writing_stay_out_until_lifted() {
+        let (mut p, tx) = pad();
+        let t = Instant::now();
+        // Escribiendo: dos contactos apoyados.
+        tx.send(frame(&[(0.3, 0.45), (0.32, 0.55)], t)).unwrap();
+        assert_eq!(p.poll(PenGuard::Writing).pan, egui::Vec2::ZERO);
+        // Se levanta el lápiz y esos mismos contactos se deslizan: nada.
+        slide(&tx, t, 1);
+        let g = p.poll(PenGuard::Off);
+        assert_eq!(g.pan, egui::Vec2::ZERO);
+        assert!(g.events.is_empty(), "tampoco es un toque: {:?}", g.events);
+        assert_eq!(p.fingers, 0);
+        // Se levantan y vuelven a apoyarse: ya cuentan.
+        tx.send(frame(&[], t + Duration::from_millis(400))).unwrap();
+        p.poll(PenGuard::Off);
+        slide(&tx, t + Duration::from_millis(500), 0);
+        assert!(p.poll(PenGuard::Off).pan.x > 300.0);
+    }
+
+    /// Con la punta apoyada no se mueve nada, aunque sean dos dedos.
+    #[test]
+    fn nothing_moves_while_writing() {
+        let (mut p, tx) = pad();
+        slide(&tx, Instant::now(), 0);
+        let g = p.poll(PenGuard::Writing);
+        assert_eq!(g.pan, egui::Vec2::ZERO);
+        assert_eq!(g.zoom, 1.0);
+    }
+
     #[test]
     fn taps_by_finger_count() {
         for n in 2..=4 {
@@ -706,7 +807,7 @@ mod tests {
             let pts: Vec<(f32, f32)> = (0..n).map(|i| (0.3 + 0.1 * i as f32, 0.5)).collect();
             tx.send(frame(&pts, t)).unwrap();
             tx.send(frame(&[], t + Duration::from_millis(120))).unwrap();
-            assert_eq!(p.poll(false).events, vec![TouchEvent::Tap(n)]);
+            assert_eq!(p.poll(PenGuard::Off).events, vec![TouchEvent::Tap(n)]);
         }
     }
 
@@ -716,10 +817,10 @@ mod tests {
         let t = Instant::now();
         tx.send(frame(&[(0.3, 0.5), (0.5, 0.5)], t)).unwrap();
         tx.send(frame(&[], t + Duration::from_millis(800))).unwrap();
-        assert!(p.poll(false).events.is_empty());
+        assert!(p.poll(PenGuard::Off).events.is_empty());
         tx.send(frame(&[(0.3, 0.5), (0.5, 0.5)], t)).unwrap();
         tx.send(frame(&[], t + Duration::from_millis(100))).unwrap();
-        assert!(p.poll(true).events.is_empty());
+        assert!(p.poll(PenGuard::Writing).events.is_empty());
     }
 
     #[test]
@@ -730,7 +831,7 @@ mod tests {
             let x = 0.7 - i as f32 * 0.01; // hacia la izquierda, 0,30 en total
             tx.send(frame(&[(x, 0.4), (x + 0.05, 0.5), (x + 0.1, 0.4), (x + 0.15, 0.45)], t + Duration::from_millis(i * 8))).unwrap();
         }
-        let g = p.poll(false);
+        let g = p.poll(PenGuard::Off);
         assert_eq!(g.pan, egui::Vec2::ZERO);
         assert_eq!(g.events, vec![TouchEvent::Swipe(4, Dir::Left), TouchEvent::Swipe(4, Dir::Left)]);
     }
@@ -747,7 +848,7 @@ mod tests {
             let pts = [(x, 0.5 - gap), (x + 0.02, 0.5 + gap)];
             tx.send(frame(&pts, t + Duration::from_millis(i * 8))).unwrap();
         }
-        let g = p.poll(false);
+        let g = p.poll(PenGuard::Off);
         assert_eq!(g.zoom, 1.0, "no hace zoom");
         assert!(g.pan.x > 300.0, "se mueve: {:?}", g.pan);
     }
@@ -764,7 +865,7 @@ mod tests {
             let pts = [(cx - r, 0.5), (cx + r, 0.5)];
             tx.send(frame(&pts, t + Duration::from_millis(i * 8))).unwrap();
         }
-        let g = p.poll(false);
+        let g = p.poll(PenGuard::Off);
         assert!(g.zoom > 2.0, "zoom = {}", g.zoom);
         assert_eq!(g.pan, egui::Vec2::ZERO);
     }
@@ -780,7 +881,7 @@ mod tests {
             let cx = 0.3 + i as f32 * 0.004;
             tx.send(frame(&[(cx - r, 0.5), (cx + r, 0.5)], t + Duration::from_millis(i * 8))).unwrap();
         }
-        let g = p.poll(false);
+        let g = p.poll(PenGuard::Off);
         assert!(g.zoom > 2.0 && g.pan.x > 50.0, "{} {:?}", g.zoom, g.pan);
     }
 
@@ -793,7 +894,7 @@ mod tests {
             let pts = [(0.5 - r, 0.5), (0.5 + r, 0.5), (0.5, 0.5 - r)];
             tx.send(frame(&pts, t + Duration::from_millis(i * 8))).unwrap();
         }
-        let g = p.poll(false);
+        let g = p.poll(PenGuard::Off);
         assert!(g.events.is_empty());
         assert!(g.zoom > 2.0, "zoom = {}", g.zoom);
     }
@@ -807,7 +908,7 @@ mod tests {
             let pts = [(0.5 - r, 0.5), (0.5 + r, 0.5), (0.5, 0.5 - r), (0.5, 0.5 + r)];
             tx.send(frame(&pts, t + Duration::from_millis(i * 8))).unwrap();
         }
-        assert_eq!(p.poll(false).events, vec![TouchEvent::Pinch(true)]);
+        assert_eq!(p.poll(PenGuard::Off).events, vec![TouchEvent::Pinch(true)]);
     }
 
     #[test]
@@ -828,7 +929,7 @@ mod tests {
             send(&[(0, 0.35 - r, 0.5), (1, 0.35 + r, 0.45), (2, rest, 0.25)], ms);
             ms += 8;
         }
-        let g = p.poll(false);
+        let g = p.poll(PenGuard::Off);
         assert!(g.events.is_empty(), "{:?}", g.events);
         assert!(g.zoom > 1.8, "zoom = {}", g.zoom);
         // Levantar los dos dedos del zoom: la yema sigue; no es un toque.
@@ -838,7 +939,7 @@ mod tests {
         send(&[(2, 0.86, 0.25), (3, 0.3, 0.5), (4, 0.45, 0.5)], ms);
         send(&[(2, 0.86, 0.25)], ms + 120);
         send(&[(2, 0.86, 0.25)], ms + 500);
-        assert_eq!(p.poll(false).events, vec![TouchEvent::Tap(2)]);
+        assert_eq!(p.poll(PenGuard::Off).events, vec![TouchEvent::Tap(2)]);
     }
 
     #[test]
@@ -851,7 +952,7 @@ mod tests {
             c.insert(0, Contact { x: 0.3, y: 0.5, w, h });
             tx.send(TouchFrame { contacts: c, raw: Vec::new(), t: t + Duration::from_millis(i as u64 * 8) }).unwrap();
         }
-        p.poll(false);
+        p.poll(PenGuard::Off);
         assert_eq!((p.fingers, p.palm_count), (1, 0));
     }
 
@@ -865,7 +966,7 @@ mod tests {
             c.insert(1, Contact { x: 0.85, y: 0.25, w: 4, h: 4 });
             tx.send(TouchFrame { contacts: c, raw: Vec::new(), t: t + Duration::from_millis(i * 8) }).unwrap();
         }
-        let g = p.poll(false);
+        let g = p.poll(PenGuard::Off);
         assert!((g.pan.x - 0.2 * 2400.0).abs() < 1.0, "pan = {:?}", g.pan);
         assert_eq!(g.zoom, 1.0);
     }
@@ -887,7 +988,7 @@ mod tests {
             c.insert(3, edge);
             tx.send(TouchFrame { contacts: c, raw: Vec::new(), t: t + Duration::from_millis(i * 8) }).unwrap();
         }
-        let g = p.poll(false);
+        let g = p.poll(PenGuard::Off);
         assert_eq!(p.fingers, 2);
         assert_eq!(p.palm_count, 2);
         assert!(g.zoom > 1.5, "zoom = {}", g.zoom);
@@ -932,6 +1033,7 @@ mod replay {
             tap_broken: false,
             multi_enabled: false,
             palms: Default::default(),
+            from_writing: Default::default(),
             big_streak: BTreeMap::new(),
             palm: PalmFilter::default(),
             palm_count: 0,
@@ -962,7 +1064,7 @@ mod replay {
             let data: Vec<u8> = f[2..].iter().map(|b| u8::from_str_radix(b, 16).unwrap()).collect();
             parse(&data, &mut contacts);
             tx.send(TouchFrame { contacts: contacts.clone(), raw: Vec::new(), t: t0 + Duration::from_millis(ms) }).unwrap();
-            let g = p.poll(false);
+            let g = p.poll(PenGuard::Off);
             max_f.add(p.fingers);
             if g.zoom != 1.0 {
                 z_samples += 1;

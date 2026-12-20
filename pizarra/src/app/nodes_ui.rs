@@ -681,7 +681,7 @@ impl Pizarra {
                 }
             }
             ctx.set_cursor_icon(CursorIcon::Grabbing);
-            ctx.request_repaint();
+            ctx.request_repaint_after(super::TICK);
         } else {
             self.nodes.palette_drag = None;
             // Solo cuenta si se suelta sobre el papel: ni en el panel ni en
@@ -1004,6 +1004,12 @@ impl Pizarra {
 /// Una casilla del panel: miniatura de la figura y su nombre debajo.
 fn palette_tile(ui: &mut egui::Ui, preset: &Preset, g: Glass) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(77.0, 80.0), Sense::click_and_drag());
+    // Lo que queda fuera de la vista no se pinta (como en `pack_tile`). Con el
+    // panel abierto, al dibujar hay un frame por cada paquete del lápiz
+    // (~133/s), y cada casilla es una miniatura vectorial más su texto.
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
     let p = ui.painter();
     if resp.hovered() || resp.dragged() {
         p.rect_filled(rect, 10.0, ACCENT.linear_multiply(0.16));

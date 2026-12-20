@@ -7,8 +7,8 @@
 //!   el propio panel ni las barras), para que «esto» o «el diagrama de la
 //!   izquierda» tengan sentido.
 //! - Lo que Claude inserta (notas en Markdown y dibujos SVG) entra como un
-//!   dibujo SVG normal: se mueve, se escala, se borra con la goma, se
-//!   deshace con ⌘Z y se exporta al PDF. Si en una misma respuesta inserta
+//!   dibujo SVG normal: se mueve, se escala, se borra seleccionándolo y con
+//!   ⌫ (la goma no lo toca), se deshace con ⌘Z y se exporta al PDF. Si en una misma respuesta inserta
 //!   varias cosas, cada una va debajo de la anterior.
 
 use super::*;
@@ -253,7 +253,7 @@ impl Pizarra {
                 self.chat.pending = None;
                 self.chat_start(ctx, text, None, now);
             } else {
-                ctx.request_repaint();
+                ctx.request_repaint_after(super::TICK);
             }
         }
         let Some(run) = &self.chat.running else { return };

@@ -84,7 +84,7 @@ impl Pizarra {
         if done && self.touch.capture.is_some() {
             self.finish_detector();
         }
-        ctx.request_repaint();
+        ctx.request_repaint_after(super::TICK);
         let g = self.glass();
         let mut close = false;
         let mut restart = false;

@@ -19,10 +19,12 @@ pub enum Action {
     ToggleFocus,
     FitAll,
     Zoom100,
+    /// Borrar lo seleccionado (con Mover o con el lazo), como ⌫.
+    Delete,
 }
 
 impl Action {
-    pub const ALL: [Action; 13] = [
+    pub const ALL: [Action; 14] = [
         Action::Nothing,
         Action::Undo,
         Action::Redo,
@@ -36,6 +38,7 @@ impl Action {
         Action::ToggleFocus,
         Action::FitAll,
         Action::Zoom100,
+        Action::Delete,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -52,6 +55,7 @@ impl Action {
             Action::ToggleFocus => "Modo foco (ocultar paneles)",
             Action::FitAll => "Ver todo el dibujo",
             Action::Zoom100 => "Zoom al 100 %",
+            Action::Delete => "Suprimir (borrar lo seleccionado)",
         }
     }
 }

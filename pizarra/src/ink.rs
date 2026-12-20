@@ -135,13 +135,17 @@ pub struct InkSettings {
     /// Botones de la tableta detectados: bit (máscara) de cada botón, en el
     /// orden en que se pulsaron en el detector (0 = sin detectar).
     pub tablet_buttons: [u8; 4],
+    /// Qué hace cada botón de la tableta (en el mismo orden).
+    pub tablet_button_actions: [crate::gestures::Action; 4],
     /// Botón de abajo del lápiz (el más cercano a la punta).
     pub pen_lower: PenAction,
     /// Botón de arriba del lápiz.
     pub pen_upper: PenAction,
     /// Distancia entre muestras de la curva, en píxeles de pantalla.
     pub curve_spacing: f32,
-    /// Sin sincronía vertical: menos latencia (se aplica al reiniciar).
+    /// Sin sincronía vertical: menos latencia (se aplica al reiniciar). Con
+    /// vsync, egui lee el lápiz al empezar el frame y después espera a la
+    /// pantalla, así que el trazo sale hasta un frame más tarde.
     pub low_latency: bool,
     /// Muestra tiempos de dibujo en pantalla.
     pub show_perf: bool,
@@ -214,10 +218,16 @@ impl Default for InkSettings {
             end_taper: 0.25,
             tip: Tip::Pen,
             tablet_buttons: [0; 4],
+            // El tercero suprime lo seleccionado: las imágenes y los SVG no
+            // se borran con la goma.
+            tablet_button_actions: {
+                use crate::gestures::Action::*;
+                [Nothing, Nothing, Delete, Nothing]
+            },
             pen_lower: PenAction::Lasso,
             pen_upper: PenAction::Eraser,
             curve_spacing: 1.5,
-            low_latency: false,
+            low_latency: true,
             show_perf: false,
             map_to_window: true,
             keep_aspect: true,

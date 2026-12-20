@@ -42,6 +42,11 @@ const PALETTE: [Color32; 7] = [
 const WIDTHS: [f32; 4] = [1.5, 3.0, 6.0, 12.0];
 const TEXT_SIZES: [f32; 4] = [18.0, 28.0, 44.0, 72.0];
 const AUTOSAVE_SECS: f64 = 5.0;
+/// Pausa mínima entre frames de una animación o un reloj (≈ 140 fps). En el
+/// modo de baja latencia no hay vsync que frene: un `request_repaint()` en
+/// cada frame pintaría miles por segundo. El lápiz no pasa por aquí: cada
+/// paquete pide su frame al momento desde el hilo lector.
+pub(crate) const TICK: std::time::Duration = std::time::Duration::from_millis(7);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
@@ -219,6 +224,8 @@ pub struct Pizarra {
     pen_pan_last: Option<Pos2>,
     /// Última vez (segundos) que el lápiz estuvo cerca: rechazo de palma.
     pen_last_near: f64,
+    /// Última vez que la punta del lápiz tocaba (para el rechazo de palma).
+    pen_last_tip: f64,
     /// Centro del gesto táctil en pantalla (se marca con una cruz).
     touch_center: Option<Pos2>,
     /// El ratón está sobre el lienzo (no sobre un panel).
@@ -301,6 +308,7 @@ impl Pizarra {
             pen_down: false,
             pen_pan_last: None,
             pen_last_near: f64::MIN,
+            pen_last_tip: f64::MIN,
             touch_center: None,
             canvas_hovered: false,
             fit_on_next_frame: false,
@@ -994,7 +1002,10 @@ impl Pizarra {
                     ui.checkbox(&mut self.ink.show_touch_cross, "Marcar con una cruz el centro del zoom");
                     ui.add(egui::Slider::new(&mut self.ink.inertia, 0.0..=1.0).text("inercia al soltar"))
                         .on_hover_text("0 = el lienzo se para en seco al levantar los dedos (tableta y trackpad). Súbelo para que siga deslizando.");
-                    ui.checkbox(&mut self.ink.palm_rejection, "Ignorar el táctil con el lápiz sobre el papel");
+                    ui.checkbox(&mut self.ink.palm_rejection, "Ignorar el táctil con el lápiz sobre el papel").on_hover_text(
+                        "Con la punta apoyada no se mueve nada, y la mano que escribe no cuenta hasta que la levantas. \
+                         Con el lápiz solo cerca, el lienzo se mueve con dos dedos o más (un solo contacto, no).",
+                    );
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Apoyo la mano a la").color(g.fg()));
                         ui.selectable_value(&mut self.ink.palm_side, touch::PalmSide::Right, "derecha");
@@ -1018,7 +1029,10 @@ impl Pizarra {
                     );
                     ui.add(egui::Slider::new(&mut self.ink.curve_spacing, 0.5..=4.0).suffix(" px").text("separación de muestras"))
                         .on_hover_text("Menos = curvas más finas; más = más rápido con miles de trazos.");
-                    ui.checkbox(&mut self.ink.low_latency, "Baja latencia sin vsync (al reiniciar)");
+                    ui.checkbox(&mut self.ink.low_latency, "Baja latencia sin vsync (al reiniciar)").on_hover_text(
+                        "Con vsync, cada frame lee el lápiz y luego espera a la pantalla: el trazo sale hasta un frame (~16 ms) tarde. \
+                         Sin vsync se pinta en cuanto llega cada paquete del lápiz. Gasta algo más de batería mientras dibujas.",
+                    );
                     ui.checkbox(&mut self.ink.show_perf, "Mostrar rendimiento");
 
                     section(ui, "Gestos del táctil");
@@ -1043,6 +1057,25 @@ impl Pizarra {
                         }
                         if g.text_button(ui, "Solo deshacer/rehacer").clicked() {
                             *gm = Default::default();
+                        }
+                    });
+
+                    section(ui, "Botones de la tableta");
+                    ui.label(
+                        egui::RichText::new("En el orden en que los pulsaste en «Detectar botones de la tableta…» (menú ☰).")
+                            .size(11.0)
+                            .color(g.dim()),
+                    );
+                    egui::Grid::new("tablet-buttons-grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                        for (i, act) in self.ink.tablet_button_actions.iter_mut().enumerate() {
+                            let name = format!("Botón {}", i + 1);
+                            ui.label(egui::RichText::new(&name).color(g.fg()));
+                            egui::ComboBox::from_id_salt(("tablet-button", i)).width(170.0).selected_text(act.label()).show_ui(ui, |ui| {
+                                for a in Action::ALL {
+                                    ui.selectable_value(act, a, a.label());
+                                }
+                            });
+                            ui.end_row();
                         }
                     });
                     });
@@ -1414,11 +1447,45 @@ impl Pizarra {
                 let c = self.canvas_rect.center();
                 self.zoom_at(c, 1.0 / self.zoom);
             }
+            Action::Delete => {
+                // Escribiendo, el botón no borra nada (sería el elemento
+                // entero, no la letra).
+                let typing = self.editing_text.is_some() || self.nodes.editing.is_some() || self.edges.editing.is_some() || ctx.egui_wants_keyboard_input();
+                let lasso = self.lasso.has_selection();
+                if typing {
+                    self.flash("Estás escribiendo: sal del texto para suprimir", now);
+                } else if !self.delete_selection(now) {
+                    self.flash("Nada seleccionado: elige algo con Mover o con el lazo", now);
+                } else if !lasso {
+                    // (El lazo ya avisa él de cuántos ha borrado.)
+                    self.flash("Suprimido · ⌘Z para deshacer", now);
+                }
+                ctx.request_repaint();
+                return;
+            }
         }
         if !self.focus {
             self.flash(a.label(), now);
         }
         ctx.request_repaint();
+    }
+
+    /// Borra lo seleccionado: la selección de lazo o el elemento elegido con
+    /// Mover. Devuelve si había algo que borrar.
+    fn delete_selection(&mut self, now: f64) -> bool {
+        if self.lasso.has_selection() {
+            self.delete_lasso_selection(now);
+            return true;
+        }
+        let Some(i) = self.selected.take() else { return false };
+        if i >= self.doc.items.len() {
+            return false;
+        }
+        self.checkpoint();
+        self.doc.items.remove(i);
+        // Una nota se lleva lo que tuviera escrito encima.
+        self.after_items_removed();
+        true
     }
 
     /// Encuadra el documento: la primera página en A4, todo en infinito.
@@ -1888,23 +1955,58 @@ impl Pizarra {
         // --- Táctil de la tableta: los mismos gestos
         self.touch.sensitivity = self.ink.touch_sensitivity;
         self.touch.separate_pan_zoom = self.ink.separate_pan_zoom;
-        // El lápiz manda: con el lápiz cerca, dibujando, o hasta 0,4 s después
-        // de alejarlo, los dedos (o la palma apoyada) no mueven el lienzo.
-        // El lápiz manda sobre el táctil mientras su puntero esté dentro de la
-        // ventana: sobre el papel y también sobre los paneles y opciones.
+        // El lápiz manda sobre el táctil (rechazo de palma, ver `PenGuard`):
+        // - Con la punta apoyada (o recién levantada) no se mueve nada, y lo
+        //   que toque la tableta en ese momento (la palma) no cuenta hasta
+        //   que se levante.
+        // - Con el lápiz solo cerca (sobre la ventana, o hasta 0,4 s después
+        //   de alejarlo) mueven el lienzo los dedos que se apoyan de nuevo, si
+        //   son dos o más. Antes no se movía nada: al pasar rápido de escribir a
+        //   deslizar con dos dedos, la mano aún sostiene el lápiz cerca y el
+        //   primer deslizamiento se perdía entero.
         let pen_on_paper = self.pen.in_range() && self.pen_pos.is_some_and(|p| ctx.content_rect().contains(p));
         if pen_on_paper || self.builder.is_some() {
             self.pen_last_near = now;
         }
-        let pen_near = self.ink.palm_rejection && now - self.pen_last_near < 0.4;
+        if self.builder.is_some() || self.pen.last.is_some_and(|p| p.tip) {
+            self.pen_last_tip = now;
+        }
+        let guard = if !self.ink.palm_rejection {
+            touch::PenGuard::Off
+        } else if now - self.pen_last_tip < 0.15 {
+            touch::PenGuard::Writing
+        } else if now - self.pen_last_near < 0.4 {
+            touch::PenGuard::Hover
+        } else {
+            touch::PenGuard::Off
+        };
         self.touch.swipe_step = self.ink.gestures.swipe_step;
         self.touch.multi_enabled = self.ink.gestures.needs_multi();
         self.touch.palm = touch::PalmFilter { side: self.ink.palm_side, margin: self.ink.palm_margin, size: self.ink.palm_size };
-        let g = self.touch.poll(pen_near);
+        let g = self.touch.poll(guard);
         if self.debug && self.touch.buttons != self.last_buttons {
             self.dlog(now, format!("botones de la tableta: 0x{:02x} (antes 0x{:02x})", self.touch.buttons, self.last_buttons));
         }
+        // Botones de la tableta: cada uno dispara su acción al pulsarlo (no al
+        // soltarlo ni mientras se mantiene). Con el detector abierto, no.
+        let pressed = self.touch.buttons & !self.last_buttons;
         self.last_buttons = self.touch.buttons;
+        if pressed != 0 && self.popup != Popup::Buttons {
+            for i in 0..4 {
+                // Sin pasar por el detector, se supone el orden de los bits.
+                let mask = match self.ink.tablet_buttons[i] {
+                    0 => 1 << i,
+                    m => m,
+                };
+                if pressed & mask != 0 {
+                    let a = self.ink.tablet_button_actions[i];
+                    if self.debug {
+                        self.dlog(now, format!("botón {} de la tableta → {}", i + 1, a.label()));
+                    }
+                    self.run_action(&ctx, a, now);
+                }
+            }
+        }
         for e in &g.events {
             let a = self.ink.gestures.action(*e);
             if self.debug {
@@ -1937,7 +2039,7 @@ impl Pizarra {
             self.offset += self.pan_vel * dt;
             // Constante de tiempo: hasta ~0,8 s con la inercia al máximo.
             self.pan_vel *= (-dt / (self.ink.inertia * 0.8)).exp();
-            ctx.request_repaint();
+            ctx.request_repaint_after(TICK);
         } else if manual_pan == Vec2::ZERO && (self.glide || self.ink.inertia == 0.0) {
             self.pan_vel = Vec2::ZERO;
         }
@@ -2077,9 +2179,9 @@ impl Pizarra {
 
         // Cursor del lápiz (el del sistema no se mueve en modo Wacom)
         // Mientras se usa el táctil (o el trackpad) no se ve el puntero.
-        // (Si el táctil se está ignorando porque el lápiz está sobre el papel,
-        // el lápiz manda y su puntero se ve aunque haya dedos o la mano apoyada.)
-        let touching = self.touch.fingers > 0 && !pen_near;
+        // (La palma apoyada al escribir no cuenta como dedos, y con el lápiz
+        // cerca un solo contacto tampoco: su puntero se sigue viendo.)
+        let touching = self.touch.fingers > 0 && (guard == touch::PenGuard::Off || self.touch.fingers >= 2);
         // Solo aparece con el lápiz cerca de la tableta.
         // Sobre un panel el puntero se dibuja encima de él (ver `pen_pointer_over_ui`).
         let over_ui = |p: Pos2| ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background);
@@ -2997,15 +3099,8 @@ impl Pizarra {
                     self.set_tool(t);
                 }
             }
-            if (pressed(Key::Delete) || pressed(Key::Backspace)) && self.lasso.has_selection() {
-                self.delete_lasso_selection(now);
-            } else if pressed(Key::Delete) || pressed(Key::Backspace) {
-                if let Some(i) = self.selected.take() {
-                    self.checkpoint();
-                    self.doc.items.remove(i);
-                    // Una nota se lleva lo que tuviera escrito encima.
-                    self.after_items_removed();
-                }
+            if pressed(Key::Delete) || pressed(Key::Backspace) {
+                self.delete_selection(now);
             }
             if pressed(Key::Escape) {
                 self.leave_selection();
@@ -3036,6 +3131,8 @@ impl eframe::App for Pizarra {
     /// Mete las lecturas del lápiz en la entrada de egui como si fueran un
     /// ratón: así funcionan también los botones, el texto y "Mover".
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // Para los hilos de la tableta (ver `tablet::has_focus`).
+        crate::tablet::set_focus(raw.viewports.get(&raw.viewport_id).and_then(|v| v.focused).unwrap_or(raw.focused));
         self.pen_frame.clear();
         // El ratón o el trackpad del Mac (un dedo) movieron la flecha de verdad
         // (los movimientos del lápiz se añaden más abajo): fuera la cruz, se ve
@@ -3176,7 +3273,12 @@ impl eframe::App for Pizarra {
         self.autosave(now);
         self.last_frame_t = now;
         if self.builder.is_some() || self.ink.show_perf {
-            ctx.request_repaint();
+            // Con el lápiz, cada paquete (~133 por segundo) ya pide un frame
+            // nuevo desde el hilo lector. Esto solo mantiene vivos los relojes
+            // (forma automática, ratón quieto). Con `request_repaint()` sin
+            // pausa, el modo sin vsync dibujaría miles de frames por segundo
+            // para nada y competiría con los que traen muestras nuevas.
+            ctx.request_repaint_after(TICK);
         } else {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(AUTOSAVE_SECS));
         }
