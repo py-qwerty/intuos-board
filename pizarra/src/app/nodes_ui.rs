@@ -126,13 +126,6 @@ impl Entry {
             Entry::Pack { id: pack, name } => Node::new_pack(id, pack, name, center, color),
         }
     }
-
-    fn kind(&self) -> NodeKind {
-        match self {
-            Entry::Preset(p) => p.kind,
-            Entry::Pack { .. } => NodeKind::PackIcon,
-        }
-    }
 }
 
 /// Las figuras propias que casan con la búsqueda (`query` ya pasada por
@@ -316,7 +309,10 @@ impl Pizarra {
         self.checkpoint();
         let id = self.doc.new_id();
         let c = self.color;
-        let node = preset.build(id, center, [c.r(), c.g(), c.b(), 255]);
+        let mut node = preset.build(id, center, [c.r(), c.g(), c.b(), 255]);
+        // Se ve siempre del mismo tamaño en pantalla, con el zoom que haya: si
+        // no, con mucho zoom una figura nueva salía enorme.
+        node.scale_by(1.0 / self.zoom.max(1e-3));
         self.doc.items.push(Item::Node(node));
         self.selected = Some(self.doc.items.len() - 1);
         self.popup = Popup::None;
@@ -667,11 +663,9 @@ impl Pizarra {
         if ctx.input(|i| i.pointer.primary_down()) {
             if let Some(p) = pointer {
                 let mut painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("node-ghost")));
-                // A su tamaño real en el lienzo, para ver cuánto va a ocupar.
-                let size = preset.kind().default_size() * self.zoom;
-                let mut n = preset.build(0, p, ink);
-                n.set_rect(Rect::from_center_size(p, size));
-                n.line_width *= self.zoom;
+                // Al tamaño con el que se va a crear: el mismo en pantalla
+                // con cualquier zoom (ver `add_node`).
+                let n = preset.build(0, p, ink);
                 painter.set_opacity(0.6);
                 paint_paths(&painter, &nodes::node_paths(&n), |q| q, 1.0);
                 if n.kind == NodeKind::PackIcon {

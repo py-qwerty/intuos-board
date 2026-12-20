@@ -42,6 +42,9 @@ pub struct Request {
     pub prompt: String,
     /// Contra qué se compila el programa (trazos, figuras, límites…).
     pub ctx: Context,
+    /// Contorno de la zona elegida (mundo). En modo SVG se vacía entera al
+    /// insertar el dibujo.
+    pub zone: Vec<Pos2>,
 }
 
 /// Caja de los puntos de un trazo (sin contar el grosor).
@@ -238,7 +241,7 @@ pub fn prepare_mode(doc: &Doc, zone: &[Pos2], color: [u8; 4], px: f32, remote: b
     let (w, h) = ((b.width() * scale).ceil().max(1.) as u32, (b.height() * scale).ceil().max(1.) as u32);
     let svg_size = svg.then_some([w, h]);
     if !remote {
-        return Some(Request { svg_size, png: vec![], png_numbers: vec![], prompt: String::new(), ctx });
+        return Some(Request { svg_size, png: vec![], png_numbers: vec![], prompt: String::new(), ctx, zone: zone.to_vec() });
     }
 
     let png = render_png(&ctx, w.max(1), h.max(1), false);
@@ -247,11 +250,11 @@ pub fn prepare_mode(doc: &Doc, zone: &[Pos2], color: [u8; 4], px: f32, remote: b
         let prompt = format!(
             "El boceto ocupa {w} × {h} píxeles en la imagen (solo como referencia: el diagrama limpio tiene el tamaño que tú elijas). Color de tinta: {color}. Fondo transparente. Primero di en una línea qué representa el boceto; después llama a compilar."
         );
-        return Some(Request { svg_size, png, png_numbers: vec![], prompt, ctx });
+        return Some(Request { svg_size, png, png_numbers: vec![], prompt, ctx, zone: zone.to_vec() });
     }
     let png_numbers = if needs_numbers(&ctx) { render_png(&ctx, w.max(1), h.max(1), true) } else { Vec::new() };
     let prompt = describe(&ctx, w, h);
-    Some(Request { svg_size, png, png_numbers, prompt, ctx })
+    Some(Request { svg_size, png, png_numbers, prompt, ctx, zone: zone.to_vec() })
 }
 
 fn to_img(ctx: &Context, p: Pos2) -> Pos2 {
@@ -580,6 +583,71 @@ fn same_stroke(a: &Stroke, b: &Stroke) -> bool {
 /// Compila `program` contra el documento tal como está ahora y lo aplica.
 /// Si mientras tanto se han creado elementos, los identificadores nuevos
 /// siguen sin chocar; si se borró una figura que el programa usaba, error.
+/// Vacía la zona marcada para poner el SVG encima, sin restos del boceto.
+///
+/// Los trazos que el SVG sustituye ya se han quitado enteros. Aquí se va el
+/// resto: los trazos que quedan (puntos sueltos, rotulador, lo escrito en
+/// notas o los que solo tienen un trozo dentro) se recortan por el borde de
+/// la zona, y las figuras, textos y conectores de dentro se quitan. Las
+/// imágenes y otros SVG se quedan: debajo puede haber una foto o una página,
+/// y tampoco los borra la goma. Devuelve cuántos elementos ha tocado.
+pub fn clear_zone(items: &mut Vec<Item>, zone: &[Pos2]) -> usize {
+    if zone.len() < 3 {
+        return 0;
+    }
+    let inside = |p: Pos2| lazo::contains(zone, p);
+    // Los conectores se miran antes de quitar las figuras a las que se enganchan.
+    let edges_inside: std::collections::HashSet<u64> = items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Edge(e) => {
+                let r = crate::edges::route(e, items)?;
+                (!r.pts.is_empty() && r.pts.iter().all(|&p| inside(p))).then_some(e.id)
+            }
+            _ => None,
+        })
+        .collect();
+    let mut touched = 0;
+    let mut out = Vec::with_capacity(items.len());
+    for it in std::mem::take(items) {
+        match it {
+            Item::Stroke(s) => {
+                let flags: Vec<bool> = s.points.iter().map(|q| inside(pos2(q.x, q.y))).collect();
+                if !flags.contains(&true) {
+                    out.push(Item::Stroke(s));
+                    continue;
+                }
+                touched += 1;
+                // Se quedan los tramos de fuera. Un punto suelto pegado al
+                // borde sería otro resto: solo tramos de dos puntos o más.
+                let mut run = Vec::new();
+                for (q, inn) in s.points.iter().zip(&flags) {
+                    if !inn {
+                        run.push(*q);
+                        continue;
+                    }
+                    if run.len() >= 2 {
+                        out.push(Item::Stroke(Stroke { points: std::mem::take(&mut run), cache: Default::default(), ..s.clone() }));
+                    }
+                    run.clear();
+                }
+                if run.len() >= 2 {
+                    out.push(Item::Stroke(Stroke { points: run, cache: Default::default(), ..s.clone() }));
+                }
+            }
+            Item::Node(n) if inside(n.rect().center()) => touched += 1,
+            Item::Text(t) if inside(t.world_rect().center()) => touched += 1,
+            Item::Edge(e) if edges_inside.contains(&e.id) => touched += 1,
+            other => out.push(other),
+        }
+    }
+    *items = out;
+    // Lo escrito sobre una nota que ya no está, y conectores sin figura.
+    crate::nodes::remove_orphan_strokes(items);
+    crate::edges::detach_dead_ends(items);
+    touched
+}
+
 pub fn apply(doc: &mut Doc, req: &Request, program: &str) -> Result<Summary, String> {
     if let Some(drawn) = req.svg_size {
         let src = program.trim();
@@ -613,6 +681,8 @@ pub fn apply(doc: &mut Doc, req: &Request, program: &str) -> Result<Summary, Str
             index += 1;
             keep
         });
+        // Lo demás que haya en la zona tampoco se queda debajo del SVG.
+        clear_zone(&mut doc.items, &req.zone);
         let id = doc.new_id();
         // El diagrama tiene su propio tamaño: va centrado donde estaba el
         // boceto, a la misma escala que la imagen que vio la IA, y nunca
@@ -748,6 +818,43 @@ mod tests {
             cache: Default::default(),
             parent: None,
         }
+    }
+
+    /// Al insertar el SVG no queda nada del boceto en la zona marcada: ni
+    /// puntos sueltos, ni rotulador, ni el trozo de dentro de un trazo que
+    /// cruza el borde, ni textos. Lo de fuera y las imágenes se quedan.
+    #[test]
+    fn el_svg_vacia_toda_la_zona_marcada() {
+        let mut doc = Doc::default();
+        doc.items.push(Item::Stroke(stroke(&[(10.0, 10.0), (90.0, 90.0)]))); // boceto
+        doc.items.push(Item::Stroke(stroke(&[(50.0, 20.0)]))); // punto suelto
+        doc.items.push(Item::Stroke(Stroke { highlighter: true, ..stroke(&[(20.0, 50.0), (80.0, 50.0)]) })); // rotulador
+        // Cruza el borde derecho con el centro fuera: se queda solo lo de fuera.
+        doc.items.push(Item::Stroke(stroke(&[(70.0, 60.0), (90.0, 60.0), (110.0, 60.0), (150.0, 60.0), (200.0, 60.0)])));
+        doc.items.push(Item::Stroke(stroke(&[(300.0, 300.0), (320.0, 310.0)]))); // fuera
+        doc.items.push(Item::Text(TextBox { pos: [30.0, 30.0], text: "x".into(), size: 12.0, color: [0; 4] }));
+        let foto = crate::model::ImageItem { id: 1, pos: [0.0, 0.0], size: [100.0, 100.0], data: std::sync::Arc::new(b"\x89PNG".to_vec()) };
+        doc.items.push(Item::Image(foto));
+        doc.next_id = 10;
+
+        let zone = rect_zone(Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0)));
+        let req = prepare_mode(&doc, &zone, [0; 4], 1.0, false, true).unwrap();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect width="10" height="10"/></svg>"#;
+        apply(&mut doc, &req, svg).unwrap();
+
+        let inside = |x: f32, y: f32| lazo::contains(&zone, pos2(x, y));
+        for it in &doc.items {
+            match it {
+                Item::Stroke(s) => assert!(s.points.iter().all(|q| !inside(q.x, q.y)), "queda tinta en la zona: {:?}", s.points.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>()),
+                Item::Text(_) => panic!("el texto de la zona se tenía que ir"),
+                _ => {}
+            }
+        }
+        let strokes: Vec<&Stroke> = doc.items.iter().filter_map(|it| if let Item::Stroke(s) = it { Some(s) } else { None }).collect();
+        assert_eq!(strokes.len(), 2, "el trozo de fuera del que cruza y el de fuera");
+        assert_eq!(strokes[0].points.len(), 3, "del que cruza quedan sus 3 puntos de fuera");
+        let images = doc.items.iter().filter(|it| matches!(it, Item::Image(_))).count();
+        assert_eq!(images, 2, "la foto se queda y se añade el SVG");
     }
 
     /// Una caja con «Web» dentro, «BD» escrito a la derecha, una flecha entre

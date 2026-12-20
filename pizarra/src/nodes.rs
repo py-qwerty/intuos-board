@@ -234,6 +234,15 @@ impl Node {
         self.rect = [r.min.x, r.min.y, r.width(), r.height()];
     }
 
+    /// La misma figura `k` veces más grande (o más pequeña), con el mismo
+    /// centro: caja, grosor de línea y tamaño del texto.
+    pub fn scale_by(&mut self, k: f32) {
+        let r = self.rect();
+        self.set_rect(Rect::from_center_size(r.center(), r.size() * k));
+        self.line_width *= k;
+        self.text_size *= k;
+    }
+
     pub fn is_zone(&self) -> bool {
         self.kind.is_zone()
     }
@@ -1121,6 +1130,21 @@ pub fn find_node(items: &[Item], id: u64) -> Option<&Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Con zoom ×4, una figura nueva se crea 4 veces más pequeña en el
+    /// lienzo (caja, línea y texto) y con el mismo centro: en pantalla se ve
+    /// igual que con zoom al 100 %.
+    #[test]
+    fn scale_by_keeps_center_and_scales_everything() {
+        let mut n = Node::new(1, NodeKind::Rect, pos2(100.0, 50.0), [0; 4]);
+        let (r, lw, ts) = (n.rect(), n.line_width, n.text_size);
+        n.scale_by(0.25);
+        assert!((n.rect().center() - r.center()).length() < 1e-4);
+        assert!((n.rect().width() - r.width() / 4.0).abs() < 1e-4);
+        assert!((n.rect().height() - r.height() / 4.0).abs() < 1e-4);
+        assert!((n.line_width - lw / 4.0).abs() < 1e-6);
+        assert!((n.text_size - ts / 4.0).abs() < 1e-6);
+    }
     use crate::model::Doc;
 
     fn node(kind: NodeKind, x: f32, y: f32, w: f32, h: f32) -> Node {
