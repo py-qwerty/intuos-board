@@ -1,10 +1,20 @@
 //! IA: proveedores (Anthropic y OpenAI) y sus tokens.
 //!
 //! Ideas clave:
-//! - El token **nunca** va a un archivo (ni a `ajustes.json` ni a los
-//!   proyectos): se guarda en el Llavero de macOS o en el Administrador de
-//!   credenciales de Windows, con el crate `keyring`. En `ajustes.json` solo
-//!   queda qué proveedor está activo.
+//! - El token **nunca** va a `ajustes.json` ni a los proyectos (que están en
+//!   Documentos y pueden acabar en iCloud o compartidos). Va en
+//!   `tokens.json`, en la carpeta de configuración local del usuario:
+//!   - macOS: `~/Library/Application Support/Pizarra`, con permisos 600 (solo
+//!     lo puede leer tu usuario);
+//!   - Windows: `%LOCALAPPDATA%\Pizarra`, que ya es solo de tu usuario y, a
+//!     diferencia de `%APPDATA%`, no se copia a otros equipos con los perfiles
+//!     móviles.
+//!   Es lo mismo que hacen las CLI de Anthropic o AWS.
+//! - Antes iba en el Llavero (macOS) o en el Administrador de credenciales
+//!   (Windows), pero macOS pedía la contraseña en cada uso (la app no está
+//!   firmada: cada compilación nueva invalida el «Permitir siempre»). Lo que
+//!   hubiera allí se pasa al archivo una sola vez y se borra de allí.
+//! - Se lee del disco una vez por arranque y se queda en memoria.
 //! - Se pueden guardar los dos tokens a la vez; las funciones de IA usarán el
 //!   del proveedor activo.
 //! - Comprobar un token es pedir la lista de modelos al proveedor: no gasta
@@ -12,10 +22,12 @@
 //!   ventana; el resultado llega por un canal.
 
 use serde::{Deserialize, Serialize};
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
-/// Nombre del "servicio" con el que se guardan los tokens en el Llavero.
+/// Nombre del "servicio" con el que se guardaban los tokens en el Llavero
+/// (solo para pasarlos al archivo).
 const KEYRING_SERVICE: &str = "Pizarra";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -60,26 +72,116 @@ impl Provider {
     }
 }
 
-// ============================================================== Llavero
+// ============================================================== tokens
 
-fn entry(p: Provider) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(KEYRING_SERVICE, p.keyring_user()).map_err(|e| format!("no se puede abrir el Llavero: {e}"))
+/// Contenido de `tokens.json`.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+struct TokenFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anthropic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    openai: Option<String>,
+    /// Ya se ha mirado el Llavero: no se vuelve a mirar (pediría la contraseña).
+    #[serde(default)]
+    keychain_checked: bool,
 }
 
-/// Token guardado del proveedor (None si no hay o no se puede leer).
+impl TokenFile {
+    fn slot(&mut self, p: Provider) -> &mut Option<String> {
+        match p {
+            Provider::Anthropic => &mut self.anthropic,
+            Provider::OpenAi => &mut self.openai,
+        }
+    }
+}
+
+fn tokens_path() -> Option<PathBuf> {
+    dirs::config_local_dir().map(|d| d.join("Pizarra").join("tokens.json"))
+}
+
+fn read_tokens(path: &Path) -> Option<TokenFile> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Escribe el archivo entero, solo legible por el usuario (carpeta 700,
+/// archivo 600). Primero a un temporal y luego se renombra: nunca queda a medias.
+fn write_tokens(path: &Path, t: &TokenFile) -> Result<(), String> {
+    let dir = path.parent().ok_or("ruta de tokens sin carpeta")?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir).map_err(|e| format!("no se pudo crear {}: {e}", dir.display()))?;
+    let tmp = path.with_extension("json.tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let body = serde_json::to_vec_pretty(t).map_err(|e| e.to_string())?;
+    let res = opts.open(&tmp).and_then(|mut f| std::io::Write::write_all(&mut f, &body)).and_then(|()| {
+        #[cfg(unix)]
+        std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        std::fs::rename(&tmp, path)
+    });
+    res.map_err(|e| format!("no se pudo guardar el token: {e}"))
+}
+
+/// Pasa al archivo lo que hubiera en el Llavero (una sola vez en la vida de
+/// la instalación) y lo borra de allí, para que no quede en dos sitios.
+fn import_keychain(t: &mut TokenFile) {
+    for p in Provider::ALL {
+        let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, p.keyring_user()) else { continue };
+        if let Ok(token) = entry.get_password() {
+            let token = clean(&token);
+            if !token.is_empty() && t.slot(p).is_none() {
+                *t.slot(p) = Some(token);
+            }
+            let _ = entry.delete_credential();
+        }
+    }
+    t.keychain_checked = true;
+}
+
+/// Tokens en memoria: el disco (y el Llavero, la primera vez) se mira una vez.
+static TOKENS: Mutex<Option<TokenFile>> = Mutex::new(None);
+
+fn with_tokens<R>(f: impl FnOnce(&mut TokenFile, Option<&Path>) -> R) -> R {
+    let mut guard = TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+    let path = tokens_path();
+    let tokens = guard.get_or_insert_with(|| {
+        let mut t = path.as_deref().and_then(read_tokens).unwrap_or_default();
+        if !t.keychain_checked && !cfg!(test) {
+            import_keychain(&mut t);
+            if let Some(p) = &path {
+                let _ = write_tokens(p, &t);
+            }
+        }
+        t
+    });
+    f(tokens, path.as_deref())
+}
+
+/// Token guardado del proveedor (None si no hay).
 pub fn load_token(p: Provider) -> Option<String> {
-    entry(p).ok()?.get_password().ok().filter(|t| !t.trim().is_empty())
+    with_tokens(|t, _| t.slot(p).clone()).filter(|t| !t.trim().is_empty())
+}
+
+fn store(p: Provider, token: Option<String>) -> Result<(), String> {
+    with_tokens(|t, path| {
+        let mut next = t.clone();
+        *next.slot(p) = token;
+        write_tokens(path.ok_or("no se encuentra la carpeta de configuración")?, &next)?;
+        *t = next;
+        Ok(())
+    })
 }
 
 pub fn save_token(p: Provider, token: &str) -> Result<(), String> {
-    entry(p)?.set_password(token).map_err(|e| format!("no se pudo guardar en el Llavero: {e}"))
+    store(p, Some(token.to_owned()))
 }
 
 pub fn delete_token(p: Provider) -> Result<(), String> {
-    match entry(p)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("no se pudo borrar del Llavero: {e}")),
-    }
+    store(p, None)
 }
 
 // ============================================================== formato
@@ -268,7 +370,7 @@ impl Cancel {
     pub fn stop(&self) {
         self.0.store(true, std::sync::atomic::Ordering::Release);
     }
-    fn stopped(&self) -> bool {
+    pub fn stopped(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Acquire)
     }
 }
@@ -314,15 +416,15 @@ impl Attempts {
 }
 
 #[derive(Default)]
-struct Usage {
-    input: i64,
-    output: i64,
-    read: i64,
-    written: i64,
+pub(crate) struct Usage {
+    pub input: i64,
+    pub output: i64,
+    pub read: i64,
+    pub written: i64,
 }
 
 impl Usage {
-    fn estimate(&self, model: &ClaudeModel) -> f64 {
+    pub fn estimate(&self, model: &ClaudeModel) -> f64 {
         // Tarifas orientativas de la interfaz. Caché efímera de cinco minutos.
         let rate = if model.id == CLAUDE_MODELS[0].id { 0.10 } else { 2.0 };
         (self.input as f64 + self.output as f64 * 5.0 + self.read as f64 * 0.1 + self.written as f64 * 1.25) * rate / 1_000_000.0
@@ -385,7 +487,7 @@ pub fn claude_tool_loop(
 }
 
 /// Traduce los errores de la API a algo que se pueda enseñar.
-fn call_error(e: anthropic::CallError) -> String {
+pub(crate) fn call_error(e: anthropic::CallError) -> String {
     use anthropic::{ApiErrorKind, CallError};
     match e {
         CallError::Api(e) => match e.kind() {
@@ -684,6 +786,29 @@ mod tests {
         let other = b.cancel.clone();
         other.stop();
         assert!(b.cancel.stopped());
+    }
+
+    #[test]
+    fn el_archivo_de_tokens_solo_lo_lee_el_usuario() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Pizarra").join("tokens.json");
+        let mut t = TokenFile { keychain_checked: true, ..Default::default() };
+        *t.slot(Provider::Anthropic) = Some("sk-ant-uno".into());
+        write_tokens(&path, &t).unwrap();
+        assert_eq!(read_tokens(&path).unwrap(), t);
+        // Sobrescribir no deja temporales ni cambia los permisos.
+        *t.slot(Provider::OpenAi) = Some("sk-dos".into());
+        write_tokens(&path, &t).unwrap();
+        assert_eq!(read_tokens(&path).unwrap().openai.as_deref(), Some("sk-dos"));
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        // Un archivo antiguo o a medias no rompe nada.
+        assert_eq!(serde_json::from_str::<TokenFile>("{}").unwrap(), TokenFile::default());
     }
 
     #[test]

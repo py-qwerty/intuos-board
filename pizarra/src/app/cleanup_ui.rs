@@ -412,7 +412,7 @@ impl Pizarra {
         let dim = Color32::from_rgb(110, 118, 132);
         let mono = |size: f32| FontId::monospace(size);
         // Pegado al borde derecho, por encima de la barra de abajo.
-        let at = pos2(self.canvas_rect.max.x - 6.0, self.canvas_rect.max.y - 72.0);
+        let at = pos2(self.canvas_rect.max.x - 6.0 - self.chat_inset(), self.canvas_rect.max.y - 72.0);
         let (mut close, mut cancel, mut toggle) = (false, false, false);
         let term = &self.cleanup.term;
         let running = self.cleanup.running.is_some();

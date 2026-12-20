@@ -124,6 +124,8 @@ pub enum Icon {
     Minus,
     Fit,
     Folder,
+    /// Chat con Claude: bocadillo con tres puntos.
+    Chat,
 }
 
 impl Icon {
@@ -223,6 +225,14 @@ impl Icon {
                 let body = Rect::from_min_max(at(0.08, 0.3), at(0.92, 0.85));
                 p.add(Shape::convex_polygon(vec![at(0.08, 0.3), at(0.08, 0.18), at(0.4, 0.18), at(0.48, 0.3)], c, Stroke::NONE));
                 p.rect_stroke(body, 2.0, s, egui::StrokeKind::Middle);
+            }
+            Icon::Chat => {
+                let body = Rect::from_min_max(at(0.04, 0.12), at(0.96, 0.72));
+                p.rect_stroke(body, r.height() * 0.2, s, egui::StrokeKind::Middle);
+                p.add(Shape::line(vec![at(0.24, 0.72), at(0.18, 0.95), at(0.46, 0.72)], s));
+                for x in [0.3, 0.5, 0.7] {
+                    p.circle_filled(at(x, 0.42), r.width() * 0.055, c);
+                }
             }
             Icon::Fit => {
                 for (x, y, dx, dy) in [(0.1, 0.1, 1.0, 1.0), (0.9, 0.1, -1.0, 1.0), (0.1, 0.9, 1.0, -1.0), (0.9, 0.9, -1.0, -1.0)] {

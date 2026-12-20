@@ -1,8 +1,7 @@
 //! Ventana «IA»: elegir proveedor (Anthropic u OpenAI) y meter su token.
 //!
-//! El token se guarda en el Llavero (ver `crate::ai`); aquí solo se enseña
-//! enmascarado. El Llavero se lee al abrir la ventana, no al arrancar, para
-//! que macOS no pida permiso si no se usa la IA.
+//! El token se guarda en un archivo solo legible por el usuario (ver
+//! `crate::ai`); aquí solo se enseña enmascarado.
 
 use super::*;
 use crate::ai::{self, CheckResult, Provider};
@@ -10,7 +9,7 @@ use std::sync::mpsc;
 
 #[derive(Default)]
 pub(super) struct AiPanel {
-    /// Token guardado de cada proveedor (orden de `Provider::ALL`), ya leído del Llavero.
+    /// Token guardado de cada proveedor (orden de `Provider::ALL`), ya leído.
     saved: [Option<String>; 2],
     /// Lo que se está escribiendo/pegando.
     input: String,
@@ -109,7 +108,7 @@ impl Pizarra {
                 ui.label(
                     egui::RichText::new(
                         "Elige el proveedor y pega su token. Puedes guardar los dos; las funciones de IA \
-                             usarán el que esté activo. El token se guarda en el Llavero del sistema, nunca en tus proyectos.",
+                             usarán el que esté activo. El token se guarda en tu carpeta de configuración, solo legible por tu usuario; nunca en tus proyectos.",
                     )
                     .size(12.5)
                     .color(g.dim()),
@@ -262,7 +261,7 @@ impl Pizarra {
             match ai::delete_token(active) {
                 Ok(()) => {
                     self.ai.saved[idx(active)] = None;
-                    self.ai.msg = Some((format!("Token de {} borrado del Llavero.", active.name()), true));
+                    self.ai.msg = Some((format!("Token de {} borrado.", active.name()), true));
                 }
                 Err(e) => self.ai.msg = Some((e, false)),
             }

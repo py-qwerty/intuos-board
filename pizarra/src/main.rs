@@ -12,6 +12,7 @@ use eframe::egui;
 
 mod ai;
 mod app;
+mod chat;
 mod cleanup;
 mod background;
 mod edges;
@@ -22,6 +23,7 @@ mod gestures;
 mod iconpacks;
 mod icons;
 mod lazo;
+mod markdown;
 mod model;
 mod nodes;
 mod pdf;

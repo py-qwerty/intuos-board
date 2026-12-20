@@ -25,6 +25,7 @@ mod nodes_ui;
 mod packs_ui;
 mod edges_ui;
 mod ai_ui;
+mod chat_ui;
 mod cleanup_ui;
 mod lazo_ui;
 
@@ -166,6 +167,8 @@ pub struct Pizarra {
     /// Detector guiado de los botones de la tableta.
     btn: buttons_ui::ButtonDetector,
     ai: ai_ui::AiPanel,
+    /// Chat con Claude (panel a la derecha).
+    chat: chat_ui::ChatState,
     cleanup: cleanup_ui::CleanupState,
     lasso: lazo_ui::LassoState,
     doc: Doc,
@@ -320,6 +323,7 @@ impl Pizarra {
             pm: ProjectsUi::default(),
             btn: Default::default(),
             ai: Default::default(),
+            chat: Default::default(),
             cleanup: Default::default(),
             lasso: Default::default(),
             dirty: false,
@@ -713,6 +717,7 @@ impl Pizarra {
         self.nodes_panel(ctx);
         self.node_props(ctx);
         self.edge_props(ctx);
+        self.chat_panel(ctx, now);
 
         // Acciones (arriba a la derecha)
         let actions = egui::Area::new(egui::Id::unique("actions"))
@@ -729,6 +734,9 @@ impl Pizarra {
                             self.redo();
                         }
                         g.separator(ui);
+                        if g.icon_button(ui, self.chat.open, &theme::keys("Chat con Claude: preguntas, notas y diagramas  (⌘J)"), Icon::Chat).clicked() {
+                            self.toggle_chat();
+                        }
                         if g.icon_button(ui, false, &theme::keys("Insertar imagen (también ⌘V o arrastrar)"), Icon::Image).clicked() {
                             self.insert_image_dialog(now, center, view_w);
                         }
@@ -2961,6 +2969,9 @@ impl Pizarra {
         if cmd && pressed(Key::E) {
             self.export_pdf(now);
         }
+        if cmd && pressed(Key::J) {
+            self.toggle_chat();
+        }
         if cmd && pressed(Key::Num0) {
             let c = self.canvas_rect.center();
             self.zoom_at(c, 1.0 / self.zoom);
@@ -3137,6 +3148,7 @@ impl eframe::App for Pizarra {
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas(ui, now));
         self.floating_ui(&ctx, now, center, view_w);
         self.cleanup_tick(&ctx, now);
+        self.chat_tick(&ctx, now);
         self.cleanup_terminal(&ctx, now);
         // Si el detector de botones se cerró por fuera (Esc, clic en el
         // lienzo), se guarda igualmente lo capturado.

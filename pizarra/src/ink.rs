@@ -188,7 +188,7 @@ pub struct InkSettings {
     pub shape_kind: crate::shapes::ShapeKind,
 
     // --- IA
-    /// Proveedor de IA activo. El token NO se guarda aquí sino en el Llavero
+    /// Proveedor de IA activo. El token NO se guarda aquí sino en `tokens.json`
     /// (ver `ai.rs`).
     pub ai_provider: crate::ai::Provider,
     /// Modelo de Claude para las funciones de IA (uno de `ai::CLAUDE_MODELS`).

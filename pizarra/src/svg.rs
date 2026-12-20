@@ -14,24 +14,44 @@ pub const SYSTEM: &str = r##"Recibes la foto de un boceto hecho a mano en una pi
 Formato: raíz <svg xmlns="http://www.w3.org/2000/svg" width="W" height="H" viewBox="0 0 W H"> con el tamaño que tú elijas (lo justo para el diagrama, entre 200 y 2000 px por lado); fondo transparente; usa el color de tinta indicado para trazos y textos (y "none" o ese mismo color para rellenos). Solo g, path, rect, line, polyline, polygon, circle, ellipse y text simple. Atributos geométricos, transform, fill, stroke, stroke-width, stroke-linecap, stroke-linejoin, stroke-dasharray, opacity, font-size, font-weight y text-anchor. Colores #RRGGBB o none. Sin estilos, referencias, marcadores, scripts ni imágenes. Las figuras grises de la imagen ya existen: no las copies.
 Si la herramienta devuelve errores, corrige y manda el SVG entero otra vez. Cuando sea válido, termina."##;
 
+/// Letras que pueden usar los SVG: las mismas de la app. La 0 es la normal,
+/// la 1 la de ancho fijo (`font-family="monospace"`) y las demás solo sirven
+/// de respaldo para lo que no tengan las primeras (símbolos y, si egui trae
+/// las letras de emojis, emojis).
+const FACES: [&str; 5] = ["Ubuntu-Light", "Hack", "egui-icons", "NotoEmoji-Regular", "emoji-icon-font"];
+
+/// Bytes de la letra `i` de `FACES` (None si esta compilación de egui no la trae).
+pub fn face(i: usize) -> Option<&'static [u8]> {
+    static DEFS: OnceLock<egui::FontDefinitions> = OnceLock::new();
+    Some(DEFS.get_or_init(egui::FontDefinitions::default).font_data.get(*FACES.get(i)?)?.font.as_ref().as_ref())
+}
+
+/// ¿Pide la letra de ancho fijo?
+fn wants_mono(font: &usvg::Font) -> bool {
+    font.families().iter().any(|f| match f {
+        usvg::FontFamily::Monospace => true,
+        usvg::FontFamily::Named(n) => n.eq_ignore_ascii_case("monospace") || n.eq_ignore_ascii_case("hack"),
+        _ => false,
+    })
+}
+
 struct Fonts;
 impl usvg::FontResolver for Fonts {
-    fn select_font(&self, _: &usvg::Font) -> Option<usvg::FontKey> {
-        Some(usvg::FontKey(0))
+    fn select_font(&self, font: &usvg::Font) -> Option<usvg::FontKey> {
+        Some(usvg::FontKey(wants_mono(font) as u64))
     }
-    fn select_fallback(&self, _: char, _: &usvg::Font, _: &[usvg::FontKey]) -> Option<usvg::FontKey> {
-        None
+    fn select_fallback(&self, c: char, _: &usvg::Font, used: &[usvg::FontKey]) -> Option<usvg::FontKey> {
+        use ab_glyph::Font as _;
+        (0..FACES.len()).map(|i| usvg::FontKey(i as u64)).find(|k| {
+            !used.contains(k) && face(k.0 as usize).and_then(|b| ab_glyph::FontRef::try_from_slice(b).ok()).is_some_and(|f| f.glyph_id(c).0 != 0)
+        })
     }
-    fn load(&self, _: usvg::FontKey) -> Option<usvg::FontData> {
-        static DATA: OnceLock<usvg::FontData> = OnceLock::new();
-        Some(
-            DATA.get_or_init(|| {
-                let fonts = egui::FontDefinitions::default();
-                let bytes: &[u8] = fonts.font_data["Ubuntu-Light"].font.as_ref().as_ref();
-                usvg::FontData::new(bytes.to_vec(), 0)
-            })
-            .clone(),
-        )
+    fn load(&self, key: usvg::FontKey) -> Option<usvg::FontData> {
+        static DATA: OnceLock<Vec<usvg::FontData>> = OnceLock::new();
+        DATA.get_or_init(|| (0..FACES.len()).map(|i| usvg::FontData::new(face(i).unwrap_or_default().to_vec(), 0)).collect())
+            .get(key.0 as usize)
+            .filter(|_| face(key.0 as usize).is_some())
+            .cloned()
     }
 }
 

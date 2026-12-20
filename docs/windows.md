@@ -31,6 +31,20 @@ No hay instalador ni icono propio todavía: `pizarra.exe` se copia donde se
 quiera y se abre con doble clic. En la versión *release* no aparece ventana de
 consola; en la de desarrollo (`cargo run -p pizarra`) sí, para ver errores.
 
+## IA y chat
+
+Funcionan igual que en macOS (ver [chat.md](chat.md) y [esquema.md](esquema.md)):
+
+- El chat se abre con **Ctrl+J**; **Mayús+Intro** hace un salto de línea.
+- El token se guarda en `%LOCALAPPDATA%\Pizarra\tokens.json`. Si una versión
+  anterior lo había guardado en el Administrador de credenciales de Windows,
+  la primera vez se pasa al archivo y se borra de allí, sin preguntar nada.
+- La captura de la pizarra que acompaña a cada mensaje usa la misma función
+  de eframe en los dos sistemas.
+
+Sin probar en un PC real todavía: la integración continua solo comprueba que
+compila y que pasan las pruebas.
+
 ## La tableta
 
 ### Antes de empezar

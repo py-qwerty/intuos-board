@@ -1105,8 +1105,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Prueba DE VERDAD con Claude (gasta saldo): usa el token guardado en el
-    /// Llavero (nunca se muestra), manda el dibujo de ejemplo con el bucle
+    /// Prueba DE VERDAD con Claude (gasta saldo): usa el token guardado (nunca se
+    /// muestra), manda el dibujo de ejemplo con el bucle
     /// de `compilar` y deja el registro en `target/ejemplo-ia/registro/`.
     /// Modelo: el de por defecto (Haiku) o `MODELO=claude-sonnet-5-5`.
     /// `cargo test -p pizarra claude_real -- --ignored --nocapture`
@@ -1114,7 +1114,7 @@ mod tests {
     #[ignore]
     fn claude_real() {
         use crate::ai;
-        let token = ai::load_token(ai::Provider::Anthropic).expect("no hay token de Anthropic en el Llavero");
+        let token = ai::load_token(ai::Provider::Anthropic).expect("no hay token de Anthropic guardado");
         let model = ai::claude_model(&std::env::var("MODELO").unwrap_or_else(|_| ai::CLAUDE_MODELS[0].id.into()));
         let req = prepare(&example_doc(), &zone(), [0, 0, 0, 255], 1.0).unwrap();
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/ejemplo-ia/registro");
