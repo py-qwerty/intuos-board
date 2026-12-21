@@ -120,6 +120,8 @@ pub enum Icon {
     Image,
     Background,
     Menu,
+    /// Ajustes: rueda dentada.
+    Settings,
     Plus,
     Minus,
     Fit,
@@ -213,6 +215,18 @@ impl Icon {
                 for y in [0.25, 0.5, 0.75] {
                     p.line_segment([at(0.12, y), at(0.88, y)], s);
                 }
+            }
+            Icon::Settings => {
+                // Rueda dentada: ocho dientes y un agujero en el centro.
+                let c0 = r.center();
+                let rad = r.width().min(r.height()) * 0.5;
+                for k in 0..8 {
+                    let a = k as f32 * std::f32::consts::TAU / 8.0;
+                    let d = egui::vec2(a.cos(), a.sin());
+                    p.line_segment([c0 + d * rad * 0.55, c0 + d * rad * 0.95], Stroke::new(2.6, c));
+                }
+                p.circle_stroke(c0, rad * 0.55, s);
+                p.circle_stroke(c0, rad * 0.2, s);
             }
             Icon::Plus => {
                 p.line_segment([at(0.2, 0.5), at(0.8, 0.5)], s);

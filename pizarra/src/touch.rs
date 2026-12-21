@@ -248,7 +248,29 @@ pub struct TouchPad {
     /// lienzo, y un toque con un dedo es un clic. Dos dedos o más, igual que
     /// siempre.
     pub one_finger_mouse: bool,
+    /// «Un dedo = ratón»: si el dedo de esta sesión ya mueve la flecha.
+    cursor_state: CursorState,
+    /// Lo que se ha movido el dedo mientras se esperaba a ver si llega otro.
+    cursor_pending: egui::Vec2,
 }
+
+/// Al apoyar un dedo con «un dedo = ratón» no se sabe aún si es el primero de
+/// un zoom o de un desplazamiento con dos dedos (casi nunca se apoyan a la
+/// vez). Se espera un momento: si llega otro dedo, la flecha no se mueve en
+/// todo el gesto; si no, el dedo pasa a mover la flecha con lo ya recorrido.
+#[derive(Clone, Copy, PartialEq, Default)]
+enum CursorState {
+    #[default]
+    Waiting,
+    Armed,
+    /// Hubo dos dedos o más: hasta levantarlos todos, la flecha no se mueve.
+    Blocked,
+}
+
+/// Cuánto se espera a un segundo dedo (segundos)…
+const CURSOR_WAIT_SECS: f32 = 0.13;
+/// …salvo que el dedo ya se haya movido claramente (fracción de la tableta).
+const CURSOR_WAIT_MOVE: f32 = 0.05;
 
 impl TouchPad {
     pub fn start(ctx: egui::Context) -> Self {
@@ -259,7 +281,7 @@ impl TouchPad {
         let dg = diag.clone();
         thread::spawn(move || reader_loop(tx, st, dg, ctx));
         Self { rx, status, diag, prev: BTreeMap::new(), session: Session::default(), tracks: BTreeMap::new(), tap_slots: Default::default(), tap_broken: false, multi_enabled: false, palms: Default::default(), from_writing: Default::default(),
-            big_streak: BTreeMap::new(), palm: PalmFilter::default(), palm_count: 0, last_active: Vec::new(), debug: Vec::new(), unknown: Default::default(), packets: 0, buttons: 0, mode: "—", swipe_step: 0.12, last_raw: Vec::new(), capture: None, fingers: 0, sensitivity: 2400.0, separate_pan_zoom: true, one_finger_mouse: false }
+            big_streak: BTreeMap::new(), palm: PalmFilter::default(), palm_count: 0, last_active: Vec::new(), debug: Vec::new(), unknown: Default::default(), packets: 0, buttons: 0, mode: "—", swipe_step: 0.12, last_raw: Vec::new(), capture: None, fingers: 0, sensitivity: 2400.0, separate_pan_zoom: true, one_finger_mouse: false, cursor_state: CursorState::Waiting, cursor_pending: egui::Vec2::ZERO }
     }
 
     pub fn status(&self) -> u8 {
@@ -408,7 +430,13 @@ impl TouchPad {
         }
         if now.is_empty() {
             self.session = Session::default();
+            self.cursor_state = CursorState::Waiting;
+            self.cursor_pending = egui::Vec2::ZERO;
             return;
+        }
+        if now.len() >= 2 {
+            self.cursor_state = CursorState::Blocked;
+            self.cursor_pending = egui::Vec2::ZERO;
         }
         if ignore {
             return;
@@ -448,7 +476,19 @@ impl TouchPad {
             egui::vec2(b.x - a.x, (b.y - a.y) / TOUCH_ASPECT)
         };
         if (active.len() == 1 || common.len() == 1) && self.one_finger_mouse {
-            g.cursor += delta(common[0].0) * self.sensitivity;
+            let d = delta(common[0].0) * self.sensitivity;
+            match self.cursor_state {
+                CursorState::Armed => g.cursor += d,
+                CursorState::Blocked => {}
+                CursorState::Waiting => {
+                    self.cursor_pending += d;
+                    let tr = &self.tracks[&common[0].0];
+                    if age(tr) >= CURSOR_WAIT_SECS || tr.path >= CURSOR_WAIT_MOVE {
+                        self.cursor_state = CursorState::Armed;
+                        g.cursor += std::mem::take(&mut self.cursor_pending);
+                    }
+                }
+            }
         } else if active.len() == 1 || common.len() == 1 {
             g.pan += delta(common[0].0) * self.sensitivity;
             let c = now[&common[0].0];
@@ -743,6 +783,8 @@ mod tests {
             sensitivity: 2400.0,
             separate_pan_zoom: true,
             one_finger_mouse: false,
+            cursor_state: CursorState::Waiting,
+            cursor_pending: egui::Vec2::ZERO,
         };
         (p, tx)
     }
@@ -788,6 +830,31 @@ mod tests {
         slide(&tx, t + Duration::from_millis(500), 0);
         let g = p.poll(PenGuard::Off);
         assert!(g.pan.x > 300.0 && g.cursor == egui::Vec2::ZERO, "dos dedos: lienzo {:?} flecha {:?}", g.pan, g.cursor);
+    }
+
+    /// Con «un dedo = ratón», el primer dedo de un zoom (el segundo llega un
+    /// poco después) no mueve la flecha, ni antes ni después de llegar el otro.
+    #[test]
+    fn first_finger_of_a_pinch_does_not_move_cursor() {
+        let (mut p, tx) = pad();
+        p.one_finger_mouse = true;
+        let t = Instant::now();
+        let mut total = egui::Vec2::ZERO;
+        for i in 0..=8 {
+            tx.send(frame(&[(0.5 + i as f32 * 0.003, 0.5)], t + Duration::from_millis(i * 10))).unwrap();
+            total += p.poll(PenGuard::Off).cursor;
+        }
+        for i in 0..=20 {
+            let k = i as f32 * 0.01;
+            tx.send(frame(&[(0.524 - k, 0.5), (0.6 + k, 0.5)], t + Duration::from_millis(90 + i * 8))).unwrap();
+            total += p.poll(PenGuard::Off).cursor;
+        }
+        // Se levanta un dedo y el otro sigue: tampoco.
+        for i in 0..=10 {
+            tx.send(frame(&[(0.3 + i as f32 * 0.02, 0.5)], t + Duration::from_millis(300 + i * 8))).unwrap();
+            total += p.poll(PenGuard::Off).cursor;
+        }
+        assert_eq!(total, egui::Vec2::ZERO);
     }
 
     /// Con «un dedo = ratón», tocar y levantar un dedo es un clic; sin la
@@ -1101,6 +1168,8 @@ mod replay {
             // SEPARAR=0 reproduce el modo antiguo (mover y zoom a la vez).
             separate_pan_zoom: std::env::var("SEPARAR").map_or(true, |v| v != "0"),
             one_finger_mouse: false,
+            cursor_state: CursorState::Waiting,
+            cursor_pending: egui::Vec2::ZERO,
         };
         let t0 = Instant::now();
         let mut contacts = BTreeMap::new();

@@ -761,6 +761,10 @@ impl Pizarra {
                         if g.icon_button(ui, bg_open, "Fondo", Icon::Background).clicked() {
                             self.popup = if bg_open { Popup::None } else { Popup::Background };
                         }
+                        let settings_open = self.popup == Popup::Ink;
+                        if g.icon_button(ui, settings_open, "Ajustes (lápiz, táctil, tableta…)", Icon::Settings).clicked() {
+                            self.popup = if settings_open { Popup::None } else { Popup::Ink };
+                        }
                         let menu_open = self.popup == Popup::Menu;
                         if g.icon_button(ui, menu_open, "Archivo y ajustes", Icon::Menu).clicked() {
                             self.popup = if menu_open { Popup::None } else { Popup::Menu };
@@ -921,7 +925,7 @@ impl Pizarra {
                 g.frame().inner_margin(egui::Margin::same(14)).show(ui, |ui| {
                     ui.set_width(320.0);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Trazo").size(15.0).strong().color(g.fg()));
+                        ui.label(egui::RichText::new("Ajustes").size(15.0).strong().color(g.fg()));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if g.text_button(ui, "Restablecer").on_hover_text("Vuelve a los valores de fábrica").clicked() {
                                 self.ink = InkSettings::default();
@@ -999,7 +1003,7 @@ impl Pizarra {
                         }
                     });
 
-                    section(ui, "Tableta");
+                    section(ui, "Tableta y táctil");
                     ui.checkbox(&mut self.ink.map_to_window, "La tableta = la ventana (si no, toda la pantalla)");
                     ui.checkbox(&mut self.ink.keep_aspect, "Mantener proporción (círculos redondos)");
                     ui.add(egui::Slider::new(&mut self.ink.pressure_threshold, 0.0..=0.3).text("umbral de presión"))
@@ -1193,7 +1197,7 @@ impl Pizarra {
                         self.popup = Popup::None;
                         self.insert_image_dialog(now, center, view_w);
                     }
-                    if item(ui, "Ajustes del trazo…", "") {
+                    if item(ui, "Ajustes…", "") {
                         self.popup = Popup::Ink;
                     }
                     if item(ui, "Pasar a limpio con IA…", "") {
