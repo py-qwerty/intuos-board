@@ -434,9 +434,17 @@ impl TouchPad {
             self.cursor_pending = egui::Vec2::ZERO;
             return;
         }
-        if now.len() >= 2 {
+        if now.len() >= 2 && self.cursor_state != CursorState::Blocked {
             self.cursor_state = CursorState::Blocked;
             self.cursor_pending = egui::Vec2::ZERO;
+            // El recorrido que llevaba el primer dedo (moviendo la flecha) no
+            // cuenta para decidir qué dedos mueven el lienzo: si no, el dedo
+            // recién apoyado parecería quieto y no habría zoom.
+            if self.one_finger_mouse {
+                for tr in self.tracks.values_mut() {
+                    tr.path = 0.0;
+                }
+            }
         }
         if ignore {
             return;
@@ -449,9 +457,12 @@ impl TouchPad {
         }
         common.sort_by(|a, b| b.1.total_cmp(&a.1));
         let maxp = common[0].1;
+        // Con «un dedo = ratón», dos dedos apoyados siempre son un gesto de
+        // dos dedos (pellizcar con un dedo quieto también hace zoom).
+        let mouse_multi = self.one_finger_mouse && common.len() >= 2;
         let active: Vec<u8> = common
             .iter()
-            .filter(|(_, p)| maxp < 0.02 || *p >= ACTIVE_RATIO * maxp)
+            .filter(|(_, p)| mouse_multi || maxp < 0.02 || *p >= ACTIVE_RATIO * maxp)
             .map(|(k, _)| *k)
             .collect();
         self.last_active = active.clone();
@@ -855,6 +866,28 @@ mod tests {
             total += p.poll(PenGuard::Off).cursor;
         }
         assert_eq!(total, egui::Vec2::ZERO);
+    }
+
+    /// Con «un dedo = ratón»: un dedo mueve la flecha un buen rato, llega el
+    /// segundo mucho después y se separan: es zoom.
+    #[test]
+    fn late_second_finger_pinches() {
+        let (mut p, tx) = pad();
+        p.one_finger_mouse = true;
+        let t = Instant::now();
+        for i in 0..=40 {
+            tx.send(frame(&[(0.2 + i as f32 * 0.01, 0.5)], t + Duration::from_millis(i * 10))).unwrap();
+        }
+        assert!(p.poll(PenGuard::Off).cursor.x > 0.0);
+        let mut zoom = 1.0;
+        for i in 0..=20 {
+            let k = i as f32 * 0.008;
+            tx.send(frame(&[(0.6 - k, 0.5), (0.7 + k, 0.5)], t + Duration::from_millis(1500 + i * 8))).unwrap();
+            let g = p.poll(PenGuard::Off);
+            zoom *= g.zoom;
+            assert_eq!(g.cursor, egui::Vec2::ZERO);
+        }
+        assert!(zoom > 1.2, "hace zoom: {zoom}");
     }
 
     /// Con «un dedo = ratón», tocar y levantar un dedo es un clic; sin la
