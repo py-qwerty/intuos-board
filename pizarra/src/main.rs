@@ -32,6 +32,7 @@ mod pen;
 mod projects;
 mod shapes;
 mod svg;
+mod syscursor;
 mod tablet;
 mod theme;
 mod touch;

@@ -191,6 +191,11 @@ pub struct Gesture {
     pub center: Option<(f32, f32)>,
     /// Gestos terminados en este frame (toques, deslizar, pellizcos).
     pub events: Vec<TouchEvent>,
+    /// Con `one_finger_mouse`: cuánto mover la flecha del sistema, en la misma
+    /// escala que `pan` (puntos de pantalla), sin aceleración todavía.
+    pub cursor: egui::Vec2,
+    /// Con `one_finger_mouse`: un toque con un dedo (clic).
+    pub click: bool,
 }
 
 pub struct TouchPad {
@@ -239,6 +244,10 @@ pub struct TouchPad {
     /// Mover y zoom por separado: cada gesto de dos dedos hace una cosa u
     /// otra (si no, las dos a la vez, como antes).
     pub separate_pan_zoom: bool,
+    /// Un dedo mueve la flecha del sistema (como un touchpad) en vez del
+    /// lienzo, y un toque con un dedo es un clic. Dos dedos o más, igual que
+    /// siempre.
+    pub one_finger_mouse: bool,
 }
 
 impl TouchPad {
@@ -250,7 +259,7 @@ impl TouchPad {
         let dg = diag.clone();
         thread::spawn(move || reader_loop(tx, st, dg, ctx));
         Self { rx, status, diag, prev: BTreeMap::new(), session: Session::default(), tracks: BTreeMap::new(), tap_slots: Default::default(), tap_broken: false, multi_enabled: false, palms: Default::default(), from_writing: Default::default(),
-            big_streak: BTreeMap::new(), palm: PalmFilter::default(), palm_count: 0, last_active: Vec::new(), debug: Vec::new(), unknown: Default::default(), packets: 0, buttons: 0, mode: "—", swipe_step: 0.12, last_raw: Vec::new(), capture: None, fingers: 0, sensitivity: 2400.0, separate_pan_zoom: true }
+            big_streak: BTreeMap::new(), palm: PalmFilter::default(), palm_count: 0, last_active: Vec::new(), debug: Vec::new(), unknown: Default::default(), packets: 0, buttons: 0, mode: "—", swipe_step: 0.12, last_raw: Vec::new(), capture: None, fingers: 0, sensitivity: 2400.0, separate_pan_zoom: true, one_finger_mouse: false }
     }
 
     pub fn status(&self) -> u8 {
@@ -391,6 +400,8 @@ impl TouchPad {
         if !pending {
             if self.tap_slots.len() >= 2 && !self.tap_broken {
                 g.events.push(TouchEvent::Tap(self.tap_slots.len()));
+            } else if self.tap_slots.len() == 1 && !self.tap_broken && self.one_finger_mouse {
+                g.click = true;
             }
             self.tap_slots.clear();
             self.tap_broken = false;
@@ -436,7 +447,9 @@ impl TouchPad {
             let (a, b) = (self.prev[&k], now[&k]);
             egui::vec2(b.x - a.x, (b.y - a.y) / TOUCH_ASPECT)
         };
-        if active.len() == 1 || common.len() == 1 {
+        if (active.len() == 1 || common.len() == 1) && self.one_finger_mouse {
+            g.cursor += delta(common[0].0) * self.sensitivity;
+        } else if active.len() == 1 || common.len() == 1 {
             g.pan += delta(common[0].0) * self.sensitivity;
             let c = now[&common[0].0];
             g.center = Some((c.x, c.y));
@@ -729,6 +742,7 @@ mod tests {
             fingers: 0,
             sensitivity: 2400.0,
             separate_pan_zoom: true,
+            one_finger_mouse: false,
         };
         (p, tx)
     }
@@ -754,6 +768,43 @@ mod tests {
         slide(&tx, Instant::now(), 0);
         let g = p.poll(PenGuard::Hover);
         assert!(g.pan.x > 300.0, "se mueve: {:?}", g.pan);
+    }
+
+    /// Con «un dedo = ratón», un dedo mueve la flecha y no el lienzo; dos
+    /// dedos siguen moviendo el lienzo.
+    #[test]
+    fn one_finger_mouse_moves_cursor_not_canvas() {
+        let (mut p, tx) = pad();
+        p.one_finger_mouse = true;
+        let t = Instant::now();
+        for i in 0..=20 {
+            tx.send(frame(&[(0.3 + i as f32 * 0.015, 0.5)], t + Duration::from_millis(i * 8))).unwrap();
+        }
+        let g = p.poll(PenGuard::Off);
+        assert_eq!(g.pan, egui::Vec2::ZERO);
+        assert!(g.cursor.x > 300.0, "mueve la flecha: {:?}", g.cursor);
+        tx.send(frame(&[], t + Duration::from_millis(400))).unwrap();
+        p.poll(PenGuard::Off);
+        slide(&tx, t + Duration::from_millis(500), 0);
+        let g = p.poll(PenGuard::Off);
+        assert!(g.pan.x > 300.0 && g.cursor == egui::Vec2::ZERO, "dos dedos: lienzo {:?} flecha {:?}", g.pan, g.cursor);
+    }
+
+    /// Con «un dedo = ratón», tocar y levantar un dedo es un clic; sin la
+    /// opción, no hace nada.
+    #[test]
+    fn one_finger_tap_clicks_only_in_mouse_mode() {
+        for on in [true, false] {
+            let (mut p, tx) = pad();
+            p.one_finger_mouse = on;
+            let t = Instant::now();
+            tx.send(frame(&[(0.5, 0.5)], t)).unwrap();
+            tx.send(frame(&[(0.5, 0.5)], t + Duration::from_millis(40))).unwrap();
+            tx.send(frame(&[], t + Duration::from_millis(80))).unwrap();
+            let g = p.poll(PenGuard::Off);
+            assert_eq!(g.click, on);
+            assert!(g.events.is_empty());
+        }
     }
 
     /// Con el lápiz cerca, un solo contacto (un nudillo) no mueve el lienzo.
@@ -1049,6 +1100,7 @@ mod replay {
             sensitivity: 2400.0,
             // SEPARAR=0 reproduce el modo antiguo (mover y zoom a la vez).
             separate_pan_zoom: std::env::var("SEPARAR").map_or(true, |v| v != "0"),
+            one_finger_mouse: false,
         };
         let t0 = Instant::now();
         let mut contacts = BTreeMap::new();

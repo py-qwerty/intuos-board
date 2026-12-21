@@ -228,6 +228,8 @@ pub struct Pizarra {
     pen_last_tip: f64,
     /// Centro del gesto táctil en pantalla (se marca con una cruz).
     touch_center: Option<Pos2>,
+    /// «Un dedo = ratón»: lleva los decimales y la aceleración de la flecha.
+    finger_mouse: crate::syscursor::FingerMouse,
     /// El ratón está sobre el lienzo (no sobre un panel).
     canvas_hovered: bool,
     /// Encuadrar el documento en cuanto se conozca el tamaño del lienzo.
@@ -270,6 +272,12 @@ pub struct Pizarra {
 }
 
 impl Pizarra {
+    /// Los dedos sobre el táctil esconden la flecha, salvo un solo dedo con
+    /// «un dedo = ratón» (entonces el dedo es el ratón).
+    fn touch_hides_arrow(&self) -> bool {
+        self.touch.fingers > 0 && !(self.ink.one_finger_mouse && self.touch.fingers == 1)
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let mut app = Self {
@@ -310,6 +318,7 @@ impl Pizarra {
             pen_last_near: f64::MIN,
             pen_last_tip: f64::MIN,
             touch_center: None,
+            finger_mouse: Default::default(),
             canvas_hovered: false,
             fit_on_next_frame: false,
             swallow_press: false,
@@ -1000,6 +1009,10 @@ impl Pizarra {
                         .on_hover_text("Al empezar el gesto se decide: si los dedos se desplazan, solo mueve; si se abren o cierran, solo hace zoom. Así deslizar no hace zoom sin querer. Desmárcalo para hacer las dos cosas a la vez.");
                     ui.checkbox(&mut self.ink.zoom_to_screen_center, "Zoom hacia el centro de la pantalla (si no, hacia los dedos)");
                     ui.checkbox(&mut self.ink.show_touch_cross, "Marcar con una cruz el centro del zoom");
+                    ui.checkbox(&mut self.ink.one_finger_mouse, "Un dedo mueve el ratón (el lienzo, con dos dedos)").on_hover_text(
+                        "Con un dedo mueves la flecha del sistema, como en un touchpad, y un toque es un clic: así puedes ir a otra \
+                         ventana o pantalla, hacer scroll allí y volver a la pizarra con un toque. El lienzo se mueve y se amplía con dos dedos o más.",
+                    );
                     ui.add(egui::Slider::new(&mut self.ink.inertia, 0.0..=1.0).text("inercia al soltar"))
                         .on_hover_text("0 = el lienzo se para en seco al levantar los dedos (tableta y trackpad). Súbelo para que siga deslizando.");
                     ui.checkbox(&mut self.ink.palm_rejection, "Ignorar el táctil con el lápiz sobre el papel").on_hover_text(
@@ -1955,6 +1968,7 @@ impl Pizarra {
         // --- Táctil de la tableta: los mismos gestos
         self.touch.sensitivity = self.ink.touch_sensitivity;
         self.touch.separate_pan_zoom = self.ink.separate_pan_zoom;
+        self.touch.one_finger_mouse = self.ink.one_finger_mouse;
         // El lápiz manda sobre el táctil (rechazo de palma, ver `PenGuard`):
         // - Con la punta apoyada (o recién levantada) no se mueve nada, y lo
         //   que toque la tableta en ese momento (la palma) no cuenta hasta
@@ -2014,6 +2028,22 @@ impl Pizarra {
             }
             self.run_action(&ctx, a, now);
         }
+        // «Un dedo = ratón»: solo con la ventana al frente. Sin el foco, la
+        // tableta la maneja el controlador (intuos-mac-driver), que ya mueve la
+        // flecha: si Pizarra también lo hiciera, iría doble.
+        if self.ink.one_finger_mouse && ctx.input(|i| i.viewport().focused).unwrap_or(true) {
+            if g.cursor != Vec2::ZERO {
+                let dt = ctx.input(|i| i.unstable_dt);
+                let scale = if cfg!(windows) { ctx.pixels_per_point() } else { 1.0 };
+                self.finger_mouse.feed(g.cursor, dt, scale);
+                // Se ve la flecha normal mientras se mueve con el dedo.
+                self.tablet_mode = false;
+                self.touch_center = None;
+            }
+            if g.click {
+                crate::syscursor::click();
+            }
+        }
         if manual_pan != Vec2::ZERO {
             self.pan_from_tablet = false;
         }
@@ -2044,7 +2074,7 @@ impl Pizarra {
             self.pan_vel = Vec2::ZERO;
         }
         let to_screen = |(x, y): (f32, f32)| pos2(rect.min.x + x * rect.width(), rect.min.y + y * rect.height());
-        if let Some(c) = g.center {
+        if let Some(c) = g.center.filter(|_| g.cursor == Vec2::ZERO) {
             // La cruz marca el punto hacia el que se hace el zoom.
             self.touch_center = Some(if self.ink.zoom_to_screen_center { rect.center() } else { to_screen(c) });
         }
@@ -3153,7 +3183,7 @@ impl eframe::App for Pizarra {
         }
         if self.tablet_mode {
             // Mientras se usa la tableta no cuenta lo que se mueva el ratón.
-            if self.pen.in_range() || self.touch.fingers > 0 {
+            if self.pen.in_range() || self.touch_hides_arrow() {
                 self.mouse_travel = 0.0;
             }
         } else {
@@ -3255,7 +3285,7 @@ impl eframe::App for Pizarra {
         // La flecha del ratón desaparece en cuanto se usa la tableta (lápiz o
         // táctil) y no vuelve hasta que se mueva el ratón o el trackpad del Mac.
         // Con la cruz del zoom visible tampoco se ve.
-        if self.pen.in_range() || self.touch.fingers > 0 {
+        if self.pen.in_range() || self.touch_hides_arrow() {
             if !self.tablet_mode {
                 self.mouse_travel = 0.0;
             }

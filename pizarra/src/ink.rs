@@ -173,6 +173,10 @@ pub struct InkSettings {
     pub separate_pan_zoom: bool,
     /// Marca con una cruz el punto hacia el que se hace el zoom mientras se usa el táctil.
     pub show_touch_cross: bool,
+    /// Un dedo mueve la flecha del sistema (y un toque hace clic) en vez de
+    /// mover el lienzo; el lienzo se mueve con dos dedos o más. Sirve para ir
+    /// a otra ventana o pantalla con el táctil y volver.
+    pub one_finger_mouse: bool,
     /// Inercia al soltar los dedos (0 = se para en seco; 1 = desliza mucho).
     pub inertia: f32,
     /// Qué hace cada gesto de varios dedos.
@@ -240,6 +244,7 @@ impl Default for InkSettings {
             palm_size: 12,
             zoom_to_screen_center: true,
             show_touch_cross: true,
+            one_finger_mouse: false,
             inertia: 0.0,
             gestures: Default::default(),
             auto_shape_hold: true,

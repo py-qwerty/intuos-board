@@ -113,6 +113,20 @@ colección. Si abres una incidencia, copia esas líneas.
 - [ ] Al cerrar Pizarra la tableta sigue en modo Wacom hasta desenchufarla
       (igual que en macOS): mientras tanto no hace de ratón.
 
+## Un dedo = ratón
+
+En *Ajustes → táctil*, «Un dedo mueve el ratón (el lienzo, con dos dedos)»:
+con un dedo se mueve la flecha del sistema y un toque es un clic; el lienzo se
+mueve y se amplía con dos dedos o más. Sirve para ir a otra ventana o pantalla,
+hacer scroll allí (ya con el controlador `intuos-mac-driver`, que recupera la
+tableta en cuanto Pizarra pierde el foco) y volver a la pizarra con un toque.
+
+Solo actúa con la ventana de Pizarra al frente, para no mover la flecha a la
+vez que el controlador. En macOS, Pizarra necesita el permiso de
+**Accesibilidad** (Ajustes del Sistema → Privacidad y seguridad) para mover la
+flecha; sin él, el dedo no hace nada. Código en `pizarra/src/syscursor.rs`.
+Sin probar todavía con la tableta en ninguno de los dos sistemas.
+
 ## Resto de diferencias
 
 | Tema | macOS | Windows |

@@ -54,7 +54,9 @@ hidapi = { version = "2.6.7", features = ["windows-native"] }
 # API de Windows. Es la misma versión que ya trae eframe (wgpu) por dentro.
 #  - Data_Pdf + Storage_Streams: dibujar páginas de PDF con el motor del sistema.
 #  - Win32_UI_Shell: mandar archivos a la Papelera de reciclaje.
-windows = { version = "0.62.2", features = ["Data_Pdf", "Foundation", "Storage_Streams", "Win32_Foundation", "Win32_UI_Shell"] }
+#  - Win32_UI_Input_KeyboardAndMouse + WindowsAndMessaging: «un dedo = ratón»
+#    (mover la flecha y hacer clic, src/syscursor.rs).
+windows = { version = "0.62.2", features = ["Data_Pdf", "Foundation", "Storage_Streams", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 # Solo para poner el icono al .exe de Windows (ver build.rs).
 [build-dependencies]
